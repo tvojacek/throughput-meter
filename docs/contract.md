@@ -21,8 +21,8 @@ and the run ends `partial` or `failed`. Pings are not limited. The protection is
 Client can still ping during our download or transfer between our download and upload. A lease that holds the Target
 for a whole run is a next step.
 
-Each subtest has a deadline on the Client: its plan (`pings x ping_interval`, or warm-up + duration) plus a grace
-(`GRACE`, default 3s) for connection setup, the last write and the response.
+Each subtest has a deadline on the Client: its plan (`pings x ping_interval`, at least 20ms per ping, or warm-up +
+duration) plus a grace (`GRACE`, default 3s, at most 2m) for connection setup, the last write and the response.
 
 The Client also gives up on a transfer that stops moving data: the data timeout (`DATA_TIMEOUT`, 3s) ends a download
 with nothing received for 3s, and an upload whose connection takes no more of the body for 3s (socket buffer full,
