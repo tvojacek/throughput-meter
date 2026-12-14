@@ -1,0 +1,724 @@
+{
+  "uid": "speedtest-performance",
+  "title": "Speed test / Performance",
+  "description": "Throughput and latency trends, distribution and target comparison. Succeeded subtests only.",
+  "tags": [
+    "speedtest"
+  ],
+  "editable": false,
+  "graphTooltip": 1,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "schemaVersion": 41,
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "target",
+        "label": "Target",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "query": "SELECT DISTINCT target_name FROM reporting.test_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT target_name FROM reporting.test_runs ORDER BY 1",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "client",
+        "label": "Client",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "query": "SELECT DISTINCT client_name FROM reporting.test_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT client_name FROM reporting.test_runs ORDER BY 1",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "direction",
+        "label": "Direction",
+        "type": "custom",
+        "query": "download,upload",
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "download",
+            "value": "download"
+          },
+          {
+            "selected": false,
+            "text": "upload",
+            "value": "upload"
+          }
+        ]
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Speed test",
+      "type": "dashboards",
+      "tags": [
+        "speedtest"
+      ],
+      "asDropdown": false,
+      "includeVars": true,
+      "keepTime": true,
+      "icon": "external link"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "name": "Failed / partial runs",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "red",
+        "rawQuery": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' || coalesce(': ' || error, '') AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client) AND status IN ('failed', 'partial', 'interrupted')",
+        "target": {
+          "refId": "Anno",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' || coalesce(': ' || error, '') AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client) AND status IN ('failed', 'partial', 'interrupted')"
+        }
+      },
+      {
+        "name": "All runs",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "enable": false,
+        "hide": false,
+        "iconColor": "blue",
+        "rawQuery": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client)",
+        "target": {
+          "refId": "Anno",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client)"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Throughput per run",
+      "description": "Sustained speed (after warm-up) of every succeeded subtest, per target and direction.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS time, target_name || ' ' || direction AS metric, sustained_mbps AS value FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND direction IN ($direction) AND status = 'succeeded' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Throughput median / p5",
+      "description": "Per time bucket: median and 5th percentile (the slow tail; for speed the low end is the bad one).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT $__timeGroupAlias(started_at, $__interval), direction || ' ' || p.name AS metric, percentile_cont(p.f) WITHIN GROUP (ORDER BY sustained_mbps) AS value FROM reporting.throughput CROSS JOIN (VALUES ('median', 0.5), ('p5', 0.05)) AS p(name, f) WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND direction IN ($direction) AND status = 'succeeded' GROUP BY 1, direction, p.name, p.f ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Latency per run",
+      "description": "Per run: median round trip and jitter (mean difference of consecutive samples).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS time, target_name || ' median' AS metric, median_ms AS value FROM reporting.latency WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND status = 'succeeded' UNION ALL SELECT started_at, target_name || ' jitter', jitter_ms FROM reporting.latency WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND status = 'succeeded' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Latency median / p95",
+      "description": "Per time bucket: median and 95th percentile of per-run latency medians.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT $__timeGroupAlias(started_at, $__interval), p.name AS metric, percentile_cont(p.f) WITHIN GROUP (ORDER BY median_ms) AS value FROM reporting.latency CROSS JOIN (VALUES ('median', 0.5), ('p95', 0.95)) AS p(name, f) WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND status = 'succeeded' GROUP BY 1, p.name, p.f ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "histogram",
+      "title": "Throughput distribution",
+      "description": "How often each speed occurred (succeeded subtests).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sustained_mbps AS \"download\" FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND direction = 'download' AND direction IN ($direction) AND status = 'succeeded'"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sustained_mbps AS \"upload\" FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND direction = 'upload' AND direction IN ($direction) AND status = 'succeeded'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 60,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "combine": false,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "barchart",
+      "title": "Targets: median and p5 speed",
+      "description": "Best target first (by median download).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT target_name AS \"Target\", percentile_cont(0.5) WITHIN GROUP (ORDER BY sustained_mbps) FILTER (WHERE direction = 'download') AS \"download median\", percentile_cont(0.05) WITHIN GROUP (ORDER BY sustained_mbps) FILTER (WHERE direction = 'download') AS \"download p5\", percentile_cont(0.5) WITHIN GROUP (ORDER BY sustained_mbps) FILTER (WHERE direction = 'upload') AS \"upload median\", percentile_cont(0.05) WITHIN GROUP (ORDER BY sustained_mbps) FILTER (WHERE direction = 'upload') AS \"upload p5\" FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND direction IN ($direction) AND status = 'succeeded' GROUP BY 1 ORDER BY 2 DESC NULLS LAST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Mbits",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 80,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "xField": "Target",
+        "orientation": "horizontal",
+        "showValue": "auto",
+        "barWidth": 0.8,
+        "groupWidth": 0.7,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Target ranking",
+      "description": "Best to worst by median download. Speeds and latency from succeeded subtests; failure rate over finished runs.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT r.target_name AS \"Target\", count(*) AS \"Runs\", 100.0 * count(*) FILTER (WHERE r.status <> 'succeeded') / NULLIF(count(*), 0) AS \"Failure rate\", percentile_cont(0.5) WITHIN GROUP (ORDER BY d.sustained_mbps) AS \"Download median\", percentile_cont(0.05) WITHIN GROUP (ORDER BY d.sustained_mbps) AS \"Download p5\", percentile_cont(0.5) WITHIN GROUP (ORDER BY u.sustained_mbps) AS \"Upload median\", percentile_cont(0.05) WITHIN GROUP (ORDER BY u.sustained_mbps) AS \"Upload p5\", percentile_cont(0.5) WITHIN GROUP (ORDER BY l.median_ms) AS \"Latency median\", percentile_cont(0.95) WITHIN GROUP (ORDER BY l.median_ms) AS \"Latency p95\" FROM reporting.test_runs r LEFT JOIN reporting.throughput d ON d.run_id = r.run_id AND d.direction = 'download' LEFT JOIN reporting.throughput u ON u.run_id = r.run_id AND u.direction = 'upload' LEFT JOIN reporting.latency l ON l.run_id = r.run_id AND l.status = 'succeeded' WHERE $__timeFilter(r.queued_at) AND r.target_name IN ($target) AND r.client_name IN ($client) AND r.status IN ('succeeded', 'partial', 'failed', 'interrupted') GROUP BY 1 ORDER BY \"Download median\" DESC NULLS LAST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failure rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Download median"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Mbits"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Download p5"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Mbits"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Upload median"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Mbits"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Upload p5"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Mbits"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Latency median"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Latency p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,615 @@
+{
+  "uid": "speedtest-reliability",
+  "title": "Speed test / Reliability",
+  "description": "Failures per target and subtest, error details, subtest durations and warm-up.",
+  "tags": [
+    "speedtest"
+  ],
+  "editable": false,
+  "graphTooltip": 1,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "schemaVersion": 41,
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "target",
+        "label": "Target",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "query": "SELECT DISTINCT target_name FROM reporting.test_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT target_name FROM reporting.test_runs ORDER BY 1",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      },
+      {
+        "name": "client",
+        "label": "Client",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "query": "SELECT DISTINCT client_name FROM reporting.test_runs ORDER BY 1",
+        "definition": "SELECT DISTINCT client_name FROM reporting.test_runs ORDER BY 1",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      }
+    ]
+  },
+  "links": [
+    {
+      "title": "Speed test",
+      "type": "dashboards",
+      "tags": [
+        "speedtest"
+      ],
+      "asDropdown": false,
+      "includeVars": true,
+      "keepTime": true,
+      "icon": "external link"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "name": "Failed / partial runs",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "red",
+        "rawQuery": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' || coalesce(': ' || error, '') AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client) AND status IN ('failed', 'partial', 'interrupted')",
+        "target": {
+          "refId": "Anno",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' || coalesce(': ' || error, '') AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client) AND status IN ('failed', 'partial', 'interrupted')"
+        }
+      },
+      {
+        "name": "All runs",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "speedtest"
+        },
+        "enable": false,
+        "hide": false,
+        "iconColor": "blue",
+        "rawQuery": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client)",
+        "target": {
+          "refId": "Anno",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT coalesce(started_at, queued_at) AS time, finished_at AS timeend, 'run ' || run_id || ' ' || status || ' (' || client_name || ' -> ' || target_name || ')' AS text, status AS tags FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client)"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Failure rate by target",
+      "description": "Share of finished runs per bucket that were partial, failed or interrupted.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT $__timeGroupAlias(queued_at, $__interval), target_name AS metric, 100.0 * avg((status <> 'succeeded')::int) AS value FROM reporting.test_runs WHERE $__timeFilter(queued_at) AND target_name IN ($target) AND client_name IN ($client) AND status IN ('succeeded', 'partial', 'failed', 'interrupted') GROUP BY 1, 2 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Failure rate by subtest",
+      "description": "Share of finished subtests per bucket that failed or were interrupted.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT $__timeGroupAlias(started_at, $__interval), subtest AS metric, 100.0 * avg((status <> 'succeeded')::int) AS value FROM (SELECT run_id, client_name, target_name, direction AS subtest, status, error, started_at, finished_at, peer_ip, target_cert_sha256, warmup_ns, bytes, sent_bytes, unreceived_bytes FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) UNION ALL SELECT run_id, client_name, target_name, 'latency', status, error, started_at, finished_at, peer_ip, target_cert_sha256, NULL, NULL, NULL, NULL FROM reporting.latency WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client)) s WHERE status IN ('succeeded', 'failed', 'interrupted') GROUP BY 1, 2 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Failed subtests",
+      "description": "Received = measured bytes after warm-up (receiver), Sent = sender count incl. warm-up, Unreceived = sent - (warm-up + received). Peer IP and cert hash show which Target answered.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS \"Started\", run_id AS \"Run\", client_name AS \"Client\", target_name AS \"Target\", subtest AS \"Subtest\", status AS \"Status\", error AS \"Error\", bytes AS \"Received\", sent_bytes AS \"Sent\", unreceived_bytes AS \"Unreceived\", host(peer_ip) AS \"Peer IP\", target_cert_sha256 AS \"Target cert SHA-256\" FROM (SELECT run_id, client_name, target_name, direction AS subtest, status, error, started_at, finished_at, peer_ip, target_cert_sha256, warmup_ns, bytes, sent_bytes, unreceived_bytes FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) UNION ALL SELECT run_id, client_name, target_name, 'latency', status, error, started_at, finished_at, peer_ip, target_cert_sha256, NULL, NULL, NULL, NULL FROM reporting.latency WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client)) s WHERE status IN ('failed', 'interrupted') ORDER BY started_at DESC LIMIT 200"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "succeeded": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "succeeded"
+                      },
+                      "partial": {
+                        "color": "orange",
+                        "index": 1,
+                        "text": "partial"
+                      },
+                      "failed": {
+                        "color": "red",
+                        "index": 2,
+                        "text": "failed"
+                      },
+                      "interrupted": {
+                        "color": "purple",
+                        "index": 3,
+                        "text": "interrupted"
+                      },
+                      "running": {
+                        "color": "blue",
+                        "index": 4,
+                        "text": "running"
+                      },
+                      "queued": {
+                        "color": "text",
+                        "index": 5,
+                        "text": "queued"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Received"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Sent"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Unreceived"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "decbytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Subtest duration",
+      "description": "Wall time from request to end of each subtest (incl. warm-up and connection setup).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS time, subtest AS metric, extract(epoch FROM finished_at - started_at) AS value FROM (SELECT run_id, client_name, target_name, direction AS subtest, status, error, started_at, finished_at, peer_ip, target_cert_sha256, warmup_ns, bytes, sent_bytes, unreceived_bytes FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) UNION ALL SELECT run_id, client_name, target_name, 'latency', status, error, started_at, finished_at, peer_ip, target_cert_sha256, NULL, NULL, NULL, NULL FROM reporting.latency WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client)) s WHERE finished_at IS NOT NULL ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Warm-up",
+      "description": "How long the warm-up phase took per throughput subtest (excluded from sustained speed).",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS time, direction || ' duration' AS metric, warmup_ns / 1e6 AS value FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND warmup_ns IS NOT NULL ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Unreceived bytes",
+      "description": "Sender count minus everything the receiver got: data in flight or lost when the subtest ended.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "speedtest"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "speedtest"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT started_at AS time, target_name || ' ' || direction AS metric, unreceived_bytes AS value FROM reporting.throughput WHERE $__timeFilter(started_at) AND target_name IN ($target) AND client_name IN ($client) AND unreceived_bytes IS NOT NULL ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "decbytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "always",
+            "pointSize": 5,
+            "spanNulls": true,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    }
+  ]
+}
