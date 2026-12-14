@@ -203,7 +203,7 @@ Both Clients share the database login `throughput_client`; their runs differ by 
 ## Certificates in the compose stack
 
 
-Why mutual TLS (details in [analysis/readme.md](../analysis/readme.md)): the code exists to flood the network, so a forgotten
+Why mutual TLS (details in [analysis.md](../analysis.md)): the code exists to flood the network, so a forgotten
 deployment must not be usable by anyone else ("better broken than unsafe"). mTLS authenticates and authorizes both sides
 with a proven standard mechanism, needs no secret in requests or the DB, and the short validity (7 days, no CA key kept)
 makes leftover deployments expire on their own. Targets are a static, reviewable allowlist (`config/targets.json`).
