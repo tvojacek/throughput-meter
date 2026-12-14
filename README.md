@@ -164,5 +164,6 @@ make test-e2e          # compose stack + one run through the CLI
 * [docs/analytics.md](docs/analytics.md): analytics output and Grafana dashboards
 * [docs/gencerts.md](docs/gencerts.md): certificates, TLS settings, adding targets and clients
 * [docs/operations.md](docs/operations.md): passwords, network simulation, stop and reset
+* [docs/evaluation.md](docs/evaluation.md): measured accuracy, repeatability, CPU and memory use
 * [analysis.md](analysis.md): assumptions and design, written before the code
 * [analysis/](analysis/): design proposals and decisions
