@@ -15,8 +15,8 @@ commands to repeat them are at the end.
 * On loopback (no shaping) a single TLS stream reaches **~20 Gbit/s down, 11–15 Gbit/s up**, with one
   CPU core busy on each side: it measures CPU and TLS, not a network.
 * Each Go service uses **8–17 MiB of RAM** and almost no CPU when idle or on a 100 Mbit/s link.
-* One weakness found: on links slower than ~10 Mbit/s the default grace (3 s) is too short and
-  transfers fail; `GRACE=10s` on the Client fixes it ([Findings](#findings)).
+* One weakness found: with a 3 s grace, transfers on links slower than ~10 Mbit/s failed.
+  The Client now asks for 10 s by default, enough down to ~3 Mbit/s ([Findings](#findings)).
 
 ## Setup
 
@@ -42,7 +42,7 @@ Rate set with `NET_DOWN_RATE` / `NET_UP_RATE`, 3 runs each, no delay, no loss.
 | 200 / 100 Mbit/s | 177.9–188.0 ² | 94.0 % (median) | 95.27–95.45 | 95.4 % |
 | 1000 / 500 Mbit/s ³ | 954.7–954.9 | 95.5 % | 476.9–477.1 | 95.4 % |
 
-¹ with `GRACE=10s` on the Client, see [Findings](#findings). ² one run of three at 177.9, the other two 187.9 and 188.0.
+¹ with 10 s grace, today's Client default, see [Findings](#findings). ² one run of three at 177.9, the other two 187.9 and 188.0.
 ³ with `NET_BURST=1mb`. With the default 128 kb burst the same setting gave only 345–357 / 337–339 Mbit/s:
 `tbf` cannot refill a small bucket often enough on the VM's timers. That is a limit of the shaper, not of the meter.
 
@@ -112,8 +112,12 @@ Median of `docker stats` samples during a 20 s transfer, 100 % = one CPU core.
 * **Slow links need a longer grace.** At 10 / 5 Mbit/s with the default grace (3 s), 4 of 6 transfers
   failed with `context deadline exceeded`. The sender keeps writing for the whole duration, and the
   data still in its socket buffers then needs seconds to drain through the slow link; the receiver
-  waits only grace for it. With `GRACE=10s` on the Client all transfers succeeded and the rate is
-  exact. Next step: scale grace with the measured rate, or limit the send buffer on slow links.
+  waits only grace for it. With 10 s grace all transfers succeeded and the rate is exact.
+  **Changed after this measurement:** the grace is 10 s by default (`GRACE` on the Client). About
+  1–2 MB is left in the buffers, so 10 s is enough down to about 3 Mbit/s. For slower links, raise
+  `GRACE`. The real fix is a next step: derive grace from the rate measured during the warm-up, or
+  limit the send buffer on slow links. A dead connection still fails after `DATA_TIMEOUT` (3 s
+  without data), whatever the grace.
 * **The shaper has to be set up for high rates.** At 1 Gbit/s `tbf` needs a burst of about 1 MB
   (`NET_BURST=1mb`) on a VM. Otherwise it caps the link at ~350 Mbit/s, and the meter reports that cap correctly.
 * **Single-stream limit.** One TCP stream fills a link only up to window / RTT; long fat links
@@ -139,6 +143,6 @@ docker stats tm-eval-target-1-1 tm-eval-client-1-1 tm-eval-db-1
 $P --profile shaped down -v   # deletes only the tm-eval volumes
 ```
 
-For slow links, set `GRACE: 10s` in the environment of `client-1` (a compose override file), and for 1 Gbit/s and more use `NET_BURST=1mb`.
+For links below ~3 Mbit/s raise `GRACE` on `client-1` (a compose override file). For 1 Gbit/s and more, use `NET_BURST=1mb`.
 The Grafana and Client ports collide with a running main stack: stop it first, or leave out `grafana`
 and override the `client-1` port.

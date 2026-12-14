@@ -77,8 +77,9 @@ func (c RunConfig) dataTimeout() time.Duration {
 }
 
 // DefaultGrace is the extra time a subtest gets over its plan: connection setup, the last
-// write and the response.
-const DefaultGrace = 3 * time.Second
+// write, the response, and on a slow link the data still in the socket buffers (about
+// 1-2 MB, so 10s holds down to ~3 Mbit/s, see docs/evaluation.md).
+const DefaultGrace = 10 * time.Second
 
 func (c RunConfig) grace() time.Duration {
 	if c.Grace == 0 {

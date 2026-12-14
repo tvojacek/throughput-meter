@@ -22,7 +22,9 @@ Client can still ping during our download or transfer between our download and u
 for a whole run is a next step.
 
 Each subtest has a deadline on the Client: its plan (`pings x ping_interval`, at least 20ms per ping, or warm-up +
-duration) plus a grace (`GRACE`, default 3s, at most 2m) for connection setup, the last write and the response.
+duration) plus a grace (`GRACE`, default 10s, at most 2m) for connection setup, the last write, the response, and on
+a slow link the data still in the socket buffers (about 1-2 MB, so 10s holds down to ~3 Mbit/s, see
+[evaluation.md](evaluation.md#findings)).
 
 The Client also gives up on a transfer that stops moving data: the data timeout (`DATA_TIMEOUT`, 3s) ends a download
 with nothing received for 3s, and an upload whose connection takes no more of the body for 3s (socket buffer full,
@@ -69,7 +71,7 @@ Compose sets only `CLIENT_API` for the cli; the other defaults match the compose
 
 | Binary | Env (flag) |
 |---|---|
-| client | `LISTEN_ADDR`, `TLS_CA/CERT/KEY` (measurement), `API_TLS_CA/CERT/KEY` (API), `TARGETS_FILE`, `DB_HOST/PORT/NAME/USER`, `DB_PASSWORD_FILE`, `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `START_TIMEOUT` (30s), `GRACE` (3s per subtest), `DATA_TIMEOUT` (3s, a transfer that moves no data this long fails) |
+| client | `LISTEN_ADDR`, `TLS_CA/CERT/KEY` (measurement), `API_TLS_CA/CERT/KEY` (API), `TARGETS_FILE`, `DB_HOST/PORT/NAME/USER`, `DB_PASSWORD_FILE`, `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `START_TIMEOUT` (30s), `GRACE` (10s per subtest), `DATA_TIMEOUT` (3s, a transfer that moves no data this long fails) |
 | target | `LISTEN_ADDR`, `TLS_CA/CERT/KEY`, `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `SHUTDOWN_TIMEOUT` (5s), `MAX_DURATION` (30s, warm-up + duration of one transfer) |
 | cli | `CLIENT_API` (required, no default; compose sets `https://client-1:8443`), `TLS_CA/CERT/KEY` (API CA, API user cert), `TIMEOUT` (10s per request; `run` waits up to 12 minutes) |
 
