@@ -1,0 +1,66 @@
+version: "2"
+
+output:
+  path-mode: abs
+#  formats:
+#    text:
+#      print-issued-lines: false
+run:
+  timeout: 5m
+  relative-path-mode: gomod
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - noctx
+    - misspell
+    - gocyclo
+    - goconst
+    - prealloc
+    - revive
+    - gocritic
+    - nolintlint
+
+  settings:
+    govet:
+      enable:
+        - shadow
+    errcheck:
+      check-blank: true # report `x, _ := f()`
+    gocyclo:
+      min-complexity: 10
+    goconst:
+      min-occurrences: 3
+    misspell:
+      locale: US
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+          - gocyclo  # test tables and scenario steps are long by design
+      - path: demo\.go
+        linters:
+          - errcheck
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

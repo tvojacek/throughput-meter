@@ -1,0 +1,189 @@
+# Fixed project name: networks and volumes are <name>_measurement, <name>_certs, independent of the checkout directory.
+name: throughput-meter
+
+services:
+  # Random DB/Grafana passwords, generated once into volumes (ops/passwords.sh).
+  passwords:
+    build: {context: ./ops, dockerfile: passwords.Dockerfile}
+    volumes:
+      - admin_secret:/secrets/admin
+      - client_secret:/secrets/client
+      - grafana_secret:/secrets/grafana
+      - grafana_admin:/secrets/grafana-admin
+      - grafana_viewer:/secrets/grafana-viewer
+      # mounted (not only baked into the image): `up` without --build still runs the current script
+      - ./ops/passwords.sh:/passwords.sh:ro
+    network_mode: none
+
+  # mTLS certificates for targets and clients (see docs/gencerts.md). Not started by `up`
+  # (profile "certs"): run it once before the first `up`, `make up` does it:
+  #   docker compose run --rm certs                                   # creates, or keeps existing
+  #   docker compose run --rm certs -validity 168h -force             # new CA, then:
+  #   docker compose restart target-1 client-1
+  # Existing certificates are never overwritten without -force. CA key is never written.
+  # One directory per identity (target/<name>, client/<name>, api-user/<name>) with fixed file
+  # names (ca-measurement.crt, measurement.crt/.key, ca-api.crt, api.crt/.key); every
+  # service mounts only its own as /certs, so no container holds another one's key.
+  certs:
+    profiles: [certs]
+    build:
+      context: .
+      dockerfile: ops/gencerts.Dockerfile
+    command: ["-validity", "${CERT_VALIDITY:-168h}"]
+    network_mode: none
+    volumes:
+      - certs:/certs
+
+  db:
+    image: postgres:18-trixie
+    environment:
+      POSTGRES_DB: speedtest
+      POSTGRES_PASSWORD_FILE: /run/admin/password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - admin_secret:/run/admin:ro
+    networks: [database]
+    depends_on:
+      passwords: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, postgres, -d, speedtest]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: postgres:18-trixie
+    networks: [database]
+    depends_on:
+      db: {condition: service_healthy}
+    volumes:
+      - admin_secret:/run/admin:ro
+      - client_secret:/run/client:ro
+      - grafana_secret:/run/grafana:ro
+      - ./db:/schema:ro
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        export PGPASSWORD="$$(cat /run/admin/password)"
+        export CLIENT_PASSWORD="$$(cat /run/client/password)"
+        export GRAFANA_PASSWORD="$$(cat /run/grafana/password)"
+        exec psql -X -v ON_ERROR_STOP=1 -h db -U postgres -d speedtest -f /schema/init.sql
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    networks: [database]
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      # anonymous read-only view: the dashboards open without a login (bound to 127.0.0.1 only);
+      # "false" requires a login as viewer or admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/admin/password
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/overview.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - grafana_secret:/run/reader:ro
+      - grafana_admin:/run/admin:ro
+      - grafana_viewer:/run/viewer:ro
+      - ./grafana/datasource.yaml:/etc/grafana/provisioning/datasources/speedtest.yaml:ro
+      - ./grafana/dashboards.yaml:/etc/grafana/provisioning/dashboards/speedtest.yaml:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - ./grafana/users.sh:/etc/grafana/users.sh:ro
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        export READER_PASSWORD="$$(cat /run/reader/password)"
+        exec /run.sh
+    # Users: "admin" (Admin, password grafana_admin) and "viewer" (Viewer, password grafana_viewer).
+    post_start:
+      - command: [sh, /etc/grafana/users.sh]
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:3000/api/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # Target service: mTLS only, no database.
+  target-1:
+    build: {context: ., args: {CMD: target}}
+    networks: [measurement]
+    volumes:
+      # only its own directory of the certs volume (docs/gencerts.md "Layout")
+      - {type: volume, source: certs, target: /certs, read_only: true, volume: {subpath: target/target-1}}
+    restart: unless-stopped
+
+  # Optional network shaping (tc netem + tbf), profile "shaped"; see docs/operations.md "Simulating a network".
+  # Sidecars share the network namespace of target / client (their images are scratch, no tc).
+  # Download rate, delay and loss: target egress. Upload rate: client egress towards target.
+  netem-target:
+    profiles: [shaped]
+    build: {context: ./ops, dockerfile: netem.Dockerfile}
+    network_mode: service:target-1
+    cap_add: [NET_ADMIN]
+    environment:
+      DEV: eth0
+      DELAY: ${NET_DELAY:-0}
+      JITTER: ${NET_JITTER:-0ms}
+      LOSS: ${NET_LOSS:-0}
+      RATE: ${NET_DOWN_RATE:-0}
+      BURST: ${NET_BURST:-128kb}
+    volumes:
+      - ./ops/netem.sh:/netem.sh:ro
+
+  netem-client:
+    profiles: [shaped]
+    build: {context: ./ops, dockerfile: netem.Dockerfile}
+    network_mode: service:client-1
+    cap_add: [NET_ADMIN]
+    environment:
+      PEER: target-1
+      RATE: ${NET_UP_RATE:-0}
+      BURST: ${NET_BURST:-128kb}
+    volumes:
+      - ./ops/netem.sh:/netem.sh:ro
+
+  # Client service: API for the CLI, runs measurements, the only writer to the database.
+  client-1:
+    build: {context: ., args: {CMD: client}}
+    networks: [database, measurement, api]
+    ports: ["127.0.0.1:8443:8443"]
+    volumes:
+      # only its own directory of the certs volume (docs/gencerts.md "Layout")
+      - {type: volume, source: certs, target: /certs, read_only: true, volume: {subpath: client/client-1}}
+      - client_secret:/run/client:ro
+      - ./config:/config:ro
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      target-1: {condition: service_started}
+    stop_grace_period: 20s  # a cancelled run still writes its results (API shutdown waits up to 15s)
+    restart: unless-stopped
+
+  # CLI (an API user), run on demand after `up`: docker compose run --rm cli run -target target-1
+  # No depends_on: start the stack first, `run` should not start or restart other services.
+  cli:
+    build: {context: ., args: {CMD: cli}}
+    profiles: [cli]
+    networks: [api]
+    environment:
+      CLIENT_API: https://client-1:8443   # compose service name = SAN of the client's API certificate
+    volumes:
+      # only its own directory of the certs volume (docs/gencerts.md "Layout")
+      - {type: volume, source: certs, target: /certs, read_only: true, volume: {subpath: api-user/user1}}
+
+networks:
+  database: {}
+  measurement: {}
+  api: {}
+volumes:
+  pgdata: {}
+  grafana_data: {}
+  admin_secret: {}
+  client_secret: {}
+  grafana_secret: {}
+  grafana_admin: {}
+  grafana_viewer: {}
+  certs: {}
