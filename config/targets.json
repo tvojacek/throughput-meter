@@ -1,0 +1,12 @@
+[
+  {
+    "name": "target-1",
+    "uri": "https://target-1:8443",
+    "description": "target service from docker compose"
+  },
+  {
+    "name": "target-2",
+    "uri": "https://target-2:8443",
+    "description": "second target, started separately by target-compose.yml (branch extensions)"
+  }
+]

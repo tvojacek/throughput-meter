@@ -1,0 +1,6 @@
+[
+  {
+    "name": "client-1",
+    "description": "client service from docker compose"
+  }
+]
