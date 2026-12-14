@@ -4,6 +4,11 @@ Two Go services measure throughput and latency between them: the **Client** runs
 and stores every run in PostgreSQL; a **CLI** controls the Client. Client and target talk over mutual TLS.
 Optional Grafana shows the stored results, and allows easy extension of analytics without changing code.
 
+**Extensions.** This branch is the core that covers the brief: one run at a time inside `POST /runs`, one transfer
+at a time on the Target. Three extensions are in the branch `extensions` (and its pull request), each a self-contained
+commit on top of this one: a session lease that holds the Target for a whole run, a run queue with a background
+writer, and a second Target.
+
 ## How to run
 
 Prerequisites: Docker with Compose v2, `make` optional. Go 1.27 only for local development and tests.
