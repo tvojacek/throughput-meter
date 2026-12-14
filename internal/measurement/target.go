@@ -1,20 +1,26 @@
 package measurement
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 )
 
-// MaxDuration is the ceiling of any configurable time limit (Limits.MaxDuration)
+// MaxDuration is the ceiling of any configurable time limit (Limits.MaxDuration, MaxLatency)
 // and of a client's warm-up + duration: a sanity bound, not a measurement limit.
 const MaxDuration = time.Hour
+
+// MaxPings is the ceiling of Limits.MaxPings: a sanity bound that keeps pings x ping_interval
+// (at most MaxDuration) from overflowing time.Duration.
+const MaxPings = 1_000_000
 
 // DefaultMaxDuration is the Target's default limit for one transfer, warm-up included
 // (-max-duration). Longer requests are refused with 400.
@@ -23,41 +29,26 @@ const DefaultMaxDuration = 30 * time.Second
 // downloadSlice is the most a download writes between two deadline checks.
 const downloadSlice = 64 << 10
 
-// uploadGrace is extra time a Target tolerates over its max duration before it cuts an upload.
-const uploadGrace = 10 * time.Second
+// abandonWait bounds how long a request waits for the abandoned request before it (reset, so it
+// normally ends at once).
+const abandonWait = time.Second
 
-// Limits are the Target's own bounds. Use DefaultLimits and change fields.
-type Limits struct {
-	MaxDuration time.Duration // warmup + duration of one transfer
-}
-
-// DefaultLimits are the Target defaults (flags of cmd/target).
-func DefaultLimits() Limits {
-	return Limits{MaxDuration: DefaultMaxDuration}
-}
-
-func (l Limits) Validate() error {
-	if l.MaxDuration <= 0 || l.MaxDuration > MaxDuration {
-		return fmt.Errorf("max duration must be 0..%v", MaxDuration)
-	}
-	return nil
-}
-
-// MaxRequest is the longest single request (a transfer plus the upload grace). Server read/write
-// timeouts must be above it, so the handler, not the server, decides.
-func (l Limits) MaxRequest() time.Duration { return l.MaxDuration + uploadGrace }
+// uploadGrace is extra time a Target tolerates over its max duration before cutting an upload that
+// came without a session (Serve* handlers used directly). With a session the plan's grace is used.
+const uploadGrace = 2 * time.Second
 
 // Target is the server side counterpart of Download / Upload / Latency.
 //
 //	t := NewTarget(payload, DefaultLimits())
-//	srv := &http.Server{Handler: t.Handler(), ...}
+//	srv := &http.Server{Handler: t.Handler(), ConnContext: t.ConnContext, ...}
 //
-// One transfer runs at a time: a download or upload that arrives while another one runs gets
-// 429, so two measurements never share the link. Pings are not limited.
+// Handler serves the session endpoints and gates /ping, /download and /upload by the session
+// token: one run at a time holds the Target for all its subtests (see session.go).
+// The Serve* handlers alone apply no session (tests, custom muxes).
 type Target struct {
-	payload []byte
-	lim     Limits
-	busy    sync.Mutex // held for the whole transfer
+	payload  []byte
+	lim      Limits
+	sessions *sessionLease
 }
 
 // NewTarget panics on invalid limits (a programming error: cmd/target validates its flags).
@@ -68,27 +59,145 @@ func NewTarget(payload []byte, lim Limits) *Target {
 	if len(payload) == 0 {
 		panic("measurement: empty payload")
 	}
-	return &Target{payload: payload, lim: lim}
+	return &Target{payload: payload, lim: lim, sessions: newSessionLease(lim)}
 }
 
-// Handler returns the Client <-> Target contract.
+// Handler returns the Client <-> Target contract with sessions.
 func (t *Target) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ping", t.ServePing)
-	mux.Handle("GET /download", t.exclusive(t.ServeDownload))
-	mux.Handle("POST /upload", t.exclusive(t.ServeUpload))
+	mux.HandleFunc("POST /session", t.handleOpenSession)
+	mux.HandleFunc("DELETE /session", t.closeSession)
+	mux.Handle("GET /ping", t.inSession(KindLatency, t.ServePing))
+	mux.Handle("GET /download", t.inSession(KindDownload, t.ServeDownload))
+	mux.Handle("POST /upload", t.inSession(KindUpload, t.ServeUpload))
 	return mux
 }
 
-// exclusive runs h only when no other transfer runs, otherwise answers 429.
-func (t *Target) exclusive(h http.HandlerFunc) http.Handler {
+type connCtxKey struct{}
+
+// ConnContext is for http.Server.ConnContext: it lets a session reset its own connections.
+func (t *Target) ConnContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connCtxKey{}, c)
+}
+
+func requestConn(r *http.Request) net.Conn {
+	c, _ := r.Context().Value(connCtxKey{}).(net.Conn)
+	return c
+}
+
+// peerName is the CN of the verified client certificate ("" over plain HTTP).
+func peerName(r *http.Request) string {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	return r.TLS.PeerCertificates[0].Subject.CommonName
+}
+
+// handleOpenSession: POST /session -> 201 SessionGrant; 400 plan outside the limits;
+// 429 + Retry-After (seconds) while another session holds or drains the Target.
+func (t *Target) handleOpenSession(w http.ResponseWriter, r *http.Request) {
+	p, err := t.requestPlan(w, r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s, retry := t.sessions.open(peerName(r), p)
+	if s == nil {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(retry.Seconds())))))
+		http.Error(w, "target busy", http.StatusTooManyRequests)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	if err := json.NewEncoder(w).Encode(SessionGrant{
+		Token: s.token, Grace: p.grace.String(), MaxLatency: t.lim.MaxLatency.String(),
+		IdleTimeout: t.lim.IdleTimeout.String(), MaxUntil: s.maxUntil,
+	}); err != nil {
+		slog.Warn("write response", "err", err)
+	}
+}
+
+// requestPlan reads the body of POST /session (one JSON object, known fields, at most 4 KiB)
+// and checks the plan against the limits.
+func (t *Target) requestPlan(w http.ResponseWriter, r *http.Request) (plan, error) {
+	var req SessionRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return plan{}, fmt.Errorf("invalid json: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return plan{}, errors.New("invalid json: unexpected data after JSON value")
+	}
+	return t.lim.parsePlan(req)
+}
+
+// AbortedParam on DELETE /session (=1) says a subtest failed on the client: the Target drains
+// before the next session, as after a request that failed on its side.
+const AbortedParam = "aborted"
+
+// closeSession: DELETE /session -> 204 (also when it already ended); 423 not the holder.
+func (t *Target) closeSession(w http.ResponseWriter, r *http.Request) {
+	aborted := r.URL.Query().Get(AbortedParam) == "1"
+	code, msg := t.sessions.close(r.Header.Get(SessionHeader), peerName(r), requestConn(r), aborted)
+	if code != http.StatusNoContent {
+		http.Error(w, msg, code)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// outcome is how a gated handler ended; a failed one marks the session dirty.
+type outcome struct {
+	plan   plan
+	failed bool
+}
+
+type outcomeCtxKey struct{}
+
+// outcomeOf is nil when the handler runs without a session.
+func outcomeOf(r *http.Request) *outcome {
+	o, _ := r.Context().Value(outcomeCtxKey{}).(*outcome)
+	return o
+}
+
+// fail marks the request as ended abnormally (no-op without a session).
+func (o *outcome) fail() {
+	if o != nil {
+		o.failed = true
+	}
+}
+
+// inSession admits the request into the current session or refuses it:
+// 423 no session / not the holder, 410 session ended, 409 outside the plan, 429 pings too fast.
+func (t *Target) inSession(k Kind, h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !t.busy.TryLock() {
-			http.Error(w, "target busy", http.StatusTooManyRequests)
+		token, owner, conn := r.Header.Get(SessionHeader), peerName(r), requestConn(r)
+		s, code, msg := t.sessions.enter(token, owner, k, conn)
+		if s == nil && code == http.StatusConflict {
+			// the client gave up its previous request: end it, then admit this one
+			if done := t.sessions.abandonActive(token, owner, conn); done != nil {
+				select {
+				case <-done:
+					s, code, msg = t.sessions.enter(token, owner, k, conn)
+				case <-time.After(abandonWait):
+				case <-r.Context().Done():
+				}
+			} else {
+				// the old request ended between the two calls (or the session expired, or the
+				// 409 was not about an active request): decide again instead of a stale 409
+				s, code, msg = t.sessions.enter(token, owner, k, conn)
+			}
+		}
+		if s == nil {
+			http.Error(w, msg, code)
 			return
 		}
-		defer t.busy.Unlock()
-		h(w, r)
+		o := &outcome{plan: s.plan}
+		completed := false // a panic counts as an abnormal end
+		defer func() { t.sessions.exit(s, o.failed || !completed) }()
+		h(w, r.WithContext(context.WithValue(r.Context(), outcomeCtxKey{}, o)))
+		completed = true
 	})
 }
 
@@ -111,11 +220,16 @@ func parseDuration(r *http.Request, name string, allowZero bool, maxD time.Durat
 // ServeDownload streams repeated payload for ?duration= (time.ParseDuration format).
 // The client asks for warm-up + measured duration and measures on its side.
 // Bytes written by the Target are sent as HTTP trailer X-Sent-Bytes.
-// Missing/invalid/<=0/>max duration -> 400.
+// Missing/invalid/<=0/>max duration -> 400; longer than the session plan -> 409.
 func (t *Target) ServeDownload(w http.ResponseWriter, r *http.Request) {
 	d, err := parseDuration(r, "duration", false, t.lim.MaxDuration)
 	if err != nil {
 		http.Error(w, "invalid duration", http.StatusBadRequest)
+		return
+	}
+	o := outcomeOf(r)
+	if o != nil && d > o.plan.warmup+o.plan.duration {
+		http.Error(w, "duration exceeds the session plan", http.StatusConflict)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -129,7 +243,8 @@ func (t *Target) ServeDownload(w http.ResponseWriter, r *http.Request) {
 		n, err := w.Write(t.payload[off:min(off+downloadSlice, len(t.payload))])
 		sent += int64(n)
 		if err != nil {
-			return // client gone, no trailer
+			o.fail()
+			return // client gone (or session revoked), no trailer
 		}
 		off = (off + n) % len(t.payload)
 	}
@@ -140,15 +255,19 @@ func (t *Target) ServeDownload(w http.ResponseWriter, r *http.Request) {
 // {bytes, elapsed_ns, warmup_bytes, warmup_ns}.
 // Clock starts at the first body byte (TLS handshake and headers excluded),
 // bytes before start+warmup are discarded. ?warmup= is optional (default 0).
-// The body is cut (400) at the Target's max duration + uploadGrace: data still arriving that
-// long after the first byte, or a read still blocked that long after the request started.
+// The body is cut (400) at first byte + warmup + duration + grace of the session plan
+// (without a session: the Target's max duration + uploadGrace).
 func (t *Target) ServeUpload(w http.ResponseWriter, r *http.Request) {
 	warmup, err := parseDuration(r, "warmup", true, t.lim.MaxDuration)
 	if err != nil {
 		http.Error(w, "invalid warmup", http.StatusBadRequest)
 		return
 	}
-	limit := t.lim.MaxRequest()
+	o := outcomeOf(r)
+	limit := t.lim.MaxDuration + uploadGrace
+	if o != nil {
+		limit = o.plan.warmup + o.plan.duration + o.plan.grace
+	}
 
 	cutoff := uploadDeadline(w, limit)
 
@@ -164,6 +283,7 @@ func (t *Target) ServeUpload(w http.ResponseWriter, r *http.Request) {
 				m.add(n, now)
 			}
 			if now.Sub(m.start) > limit {
+				o.fail() // the client is still sending
 				http.Error(w, "upload too long", http.StatusBadRequest)
 				return
 			}
@@ -172,8 +292,9 @@ func (t *Target) ServeUpload(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if err != nil {
+			o.fail()
 			rejectLate(w, cutoff)
-			return // client gone or broken body
+			return // client gone, broken body or session revoked
 		}
 	}
 

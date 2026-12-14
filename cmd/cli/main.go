@@ -1,7 +1,7 @@
 // Command cli controls the Client service over its mTLS API.
 //
 //	cli targets
-//	cli run -target name [-tests latency,download,upload] [-duration 5s] [-warmup 1s] [-pings 10] [-ping-interval 100ms]
+//	cli run -target name [-tests latency,download,upload] [-duration 5s] [-warmup 1s] [-pings 10] [-ping-interval 100ms] [-lease-wait 2m]
 //	cli get <id>
 //	cli list [-limit 20]
 //	cli stats [-since 24h] [-target name] [-bucket 1h] [-top 3]
@@ -32,7 +32,7 @@ const usage = `usage: cli [global flags] <command> [flags]
 
 commands:
   targets                 list allowlisted targets
-  run                     run a test and print it (-target, -tests, -duration, -warmup, -pings, -ping-interval)
+  run                     run a test and print it (-target, -tests, -duration, -warmup, -pings, -ping-interval, -lease-wait)
   get <id>                show a run with its subtests
   list                    latest runs (-limit)
   stats                   analytics (-since, -target, -bucket, -top)
@@ -284,6 +284,7 @@ func (a *apiClient) runCmd(out io.Writer, args []string) error {
 	pings := f.Int("pings", 0, "latency samples (0 = server default)")
 	// a string, not a duration flag: unset (server default) and "0s" (back-to-back) differ
 	pingInterval := f.String("ping-interval", "", "gap between pings, e.g. 100ms; 0s = back-to-back if the target allows it (default: server default)")
+	leaseWait := f.Duration("lease-wait", 0, "how long the run waits for a busy target (0 = server default, 2m)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -295,14 +296,15 @@ func (a *apiClient) runCmd(out io.Writer, args []string) error {
 	}
 	req, err := buildRunRequest(runFlags{
 		target: *target, tests: *tests, duration: *duration, warmup: *warmup,
-		pings: *pings, pingInterval: *pingInterval,
+		pings: *pings, pingInterval: *pingInterval, leaseWait: *leaseWait,
 	})
 	if err != nil {
 		return err
 	}
-	// the API answers after the whole run (at most 10 minutes planned)
+	// the API answers after the whole run (at most 10 minutes planned), the wait for a busy
+	// target included
 	long := *a
-	long.timeout = max(a.timeout, runTimeout)
+	long.timeout = max(a.timeout, runTimeout+max(*leaseWait, 2*time.Minute))
 	return long.print(out, http.MethodPost, "/runs", req)
 }
 
@@ -312,7 +314,7 @@ const runTimeout = 12 * time.Minute
 // runFlags are the values of `cli run` after parsing.
 type runFlags struct {
 	target, tests, pingInterval string
-	duration, warmup            time.Duration
+	duration, warmup, leaseWait time.Duration
 	pings                       int
 }
 
@@ -330,6 +332,12 @@ func buildRunRequest(f runFlags) (map[string]any, error) {
 			return nil, fmt.Errorf("ping-interval: %w", err)
 		}
 		req["ping_interval"] = f.pingInterval
+	}
+	if f.leaseWait < 0 {
+		return nil, errors.New("lease-wait must not be negative")
+	}
+	if f.leaseWait > 0 {
+		req["lease_wait"] = f.leaseWait.String()
 	}
 	if f.tests != "" {
 		req["tests"] = strings.Split(f.tests, ",")

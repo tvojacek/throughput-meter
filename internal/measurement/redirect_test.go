@@ -19,7 +19,7 @@ func TestNewClientDoesNotFollowRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("X-Secret", "secret")
+	req.Header.Set(SessionHeader, "secret")
 	resp, err := NewClient(nil).Do(req)
 	if err != nil {
 		t.Fatal(err)

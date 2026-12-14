@@ -22,7 +22,7 @@ const (
 	StageMeasure  Stage = "measure"  // transferring the body after the warm-up (measured part)
 	StageResponse Stage = "response" // reading the upload result from the Target
 	StagePing     Stage = "ping"     // a timed latency sample (connection already open)
-	StageLease    Stage = "lease"    // the Target was busy with another transfer (429)
+	StageLease    Stage = "lease"    // no Target session (busy, plan refused) or it ended (410, 423)
 )
 
 // StageError tells in which subtest and stage an error happened. Error() gives
@@ -59,10 +59,10 @@ func stageErr(k Kind, p Stage, detail string, err error) error {
 	return &StageError{Kind: k, Stage: p, Detail: detail, Err: err}
 }
 
-// statusErr is a non-200 response. 429 means the Target is busy with another transfer.
+// statusErr is a non-200 response. 410 and 423 mean the session is gone or not ours.
 func statusErr(k Kind, code int, status string) error {
 	stage := StageRequest
-	if code == http.StatusTooManyRequests {
+	if code == http.StatusGone || code == http.StatusLocked {
 		stage = StageLease
 	}
 	return &StageError{Kind: k, Stage: stage, Err: fmt.Errorf("status %s", statusText(code, status))}

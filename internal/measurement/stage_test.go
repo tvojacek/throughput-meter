@@ -124,20 +124,17 @@ func TestStageTLS(t *testing.T) {
 			wantStage(t, err, KindDownload, StageTLS)
 			_, _, err = Latency(context.Background(), client, srv.URL, 3)
 			wantStage(t, err, KindLatency, StageTLS)
-			// An upload with a refused client certificate fails while it writes the body: in
-			// TLS 1.3 the client learns of the refusal only on its first read, so Run checks the
-			// subtests that read first.
-			wantRunStage(t, client, srv.URL, StageTLS, KindLatency, KindDownload)
+			wantRunStage(t, client, srv.URL, StageTLS)
 		})
 	}
 }
 
-// wantRunStage checks that Run reports a Target that does not answer with the connection
-// stage of every subtest.
-func wantRunStage(t *testing.T, client *http.Client, base string, stage Stage, tests ...Kind) {
+// wantRunStage checks that Run, whose first request opens the session, reports a Target
+// that does not answer with the connection stage of every subtest, not as lease.
+func wantRunStage(t *testing.T, client *http.Client, base string, stage Stage) {
 	t.Helper()
-	cfg := RunConfig{BaseURL: base, Duration: 100 * time.Millisecond}
-	res, err := Run(context.Background(), client, cfg, testPayload(t), tests)
+	cfg := RunConfig{BaseURL: base, Duration: 100 * time.Millisecond, LeaseWait: 500 * time.Millisecond}
+	res, err := Run(context.Background(), client, cfg, testPayload(t), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,14 +145,14 @@ func wantRunStage(t *testing.T, client *http.Client, base string, stage Stage, t
 
 func TestStageRequestStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "down", http.StatusServiceUnavailable)
+		http.Error(w, "busy", http.StatusTooManyRequests)
 	}))
 	t.Cleanup(srv.Close)
 	cfg := RunConfig{BaseURL: srv.URL, Duration: 100 * time.Millisecond}
 	ctx, client := context.Background(), NewClient(nil)
 	_, _, err := Download(ctx, client, cfg)
 	wantStage(t, err, KindDownload, StageRequest)
-	if !strings.Contains(err.Error(), "503 Service Unavailable") {
+	if !strings.Contains(err.Error(), "429 Too Many Requests") {
 		t.Fatalf("status text missing: %v", err)
 	}
 	_, _, err = Upload(ctx, client, cfg, testPayload(t))
@@ -286,6 +283,18 @@ func TestFormatBytes(t *testing.T) {
 	for n, want := range map[int64]string{0: "0 B", 999: "999 B", 1000: "1.00 kB", 3_880_000_000: "3.88 GB"} {
 		if got := formatBytes(n); got != want {
 			t.Errorf("formatBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+// Retry-After is clamped before it becomes a Duration: a huge value must not overflow.
+func TestRetryAfterClamp(t *testing.T) {
+	for in, want := range map[string]time.Duration{
+		"": time.Second, "x": time.Second, "0": time.Second, "-3": time.Second,
+		"2": 2 * time.Second, "60": 5 * time.Second, "10000000000": 5 * time.Second,
+	} {
+		if got := retryAfter(in); got != want {
+			t.Errorf("Retry-After %q: %v, want %v", in, got, want)
 		}
 	}
 }

@@ -29,13 +29,11 @@ import (
 type fakeStore struct {
 	mu       sync.Mutex
 	createEr error
-	// returned by CreateRun after the run was stored (error after the COMMIT)
-	createCommitErr error
-	startErr        error
-	sweepErr        error
-	finErr          error // returned for every Finished event (e.g. a permanent DB error)
-	runs            map[int64]*fakeRun
-	nextID          int64
+	startErr error
+	sweepErr error
+	finErr   error // returned for every Finished event (e.g. a permanent DB error)
+	runs     map[int64]*fakeRun
+	nextID   int64
 }
 
 type fakeRun struct {
@@ -54,7 +52,7 @@ func (f *fakeStore) CreateRun(_ context.Context, r store.NewRun) (int64, error) 
 	}
 	f.nextID++
 	f.runs[f.nextID] = &fakeRun{req: r, status: jobQueued}
-	return f.nextID, f.createCommitErr
+	return f.nextID, nil
 }
 
 func (f *fakeStore) StartRun(_ context.Context, id int64) (bool, error) {
@@ -195,6 +193,7 @@ func newEnv(t *testing.T) *env {
 	payload, _ := measurement.NewRandomBuffer(measurement.DefaultRandomBufferSize)
 	tg := measurement.NewTarget(payload, measurement.DefaultLimits())
 	tsrv := httptest.NewUnstartedServer(tg.Handler())
+	tsrv.Config.ConnContext = tg.ConnContext
 	tsrv.TLS, err = mtls.ServerConfig(targetTLS)
 	if err != nil {
 		t.Fatal(err)
@@ -316,7 +315,9 @@ func TestPostRunValidation(t *testing.T) {
 		"interval too long": `{"target":"target","ping_interval":"61m"}`,
 		"too many pings":    `{"target":"target","pings":100001}`,
 		"run too long":      `{"target":"target","tests":["latency"],"pings":1000,"ping_interval":"1s"}`,
-		"back-to-back long": `{"target":"target","tests":["latency"],"pings":100000,"ping_interval":"0s"}`,
+		"bad lease wait":    `{"target":"target","lease_wait":"5"}`,
+		"zero lease wait":   `{"target":"target","lease_wait":"0s"}`,
+		"lease wait long":   `{"target":"target","lease_wait":"61m"}`,
 		"not json":          `{`,
 		"two values":        `{"target":"target"}{"target":"target"}`,
 	} {
@@ -466,20 +467,5 @@ func TestStartFailureInterruptsRun(t *testing.T) {
 	}
 	if r := e.store.run(1); r.status == jobQueued || r.status == jobRunning {
 		t.Fatalf("status %q, want interrupted", r.status)
-	}
-}
-
-// CreateRun fails after its COMMIT: the run exists, so it is measured, not left queued.
-func TestCreateErrorAfterCommitRunsTheRun(t *testing.T) {
-	e := newEnv(t)
-	e.store.mu.Lock()
-	e.store.createCommitErr = errors.New("connection reset after commit")
-	e.store.mu.Unlock()
-	status, out := e.post(t, `{"target":"target","tests":["latency"],"pings":2}`)
-	if status != http.StatusCreated {
-		t.Fatalf("status %d %v, want 201", status, out)
-	}
-	if r := e.store.run(1); r.status == jobQueued || r.status == jobRunning {
-		t.Fatalf("status %q, want finished", r.status)
 	}
 }

@@ -23,7 +23,7 @@ func TestParseConfig(t *testing.T) {
 		t.Fatalf("defaults: %v", err)
 	}
 	if c.DBHost != "db" || c.StartTimeout != 30*time.Second ||
-		c.Grace != measurement.DefaultGrace || c.DataTimeout != measurement.DefaultDataTimeout {
+		c.Grace != defaultGrace || c.DataTimeout != measurement.DefaultDataTimeout {
 		t.Fatalf("defaults %+v", c)
 	}
 	c, err = parseConfig([]string{"-db-port", "6000"}, configtest.Env(map[string]string{"DB_PORT": "5000", "DB_HOST": "pg"}))
@@ -41,7 +41,6 @@ func TestParseConfig(t *testing.T) {
 		"no api cert":          {[]string{"-api-cert", ""}, nil},
 		"zero data timeout":    {[]string{"-data-timeout", "0s"}, nil},
 		"negative grace":       {nil, map[string]string{"GRACE": "-1s"}},
-		"grace over the cap":   {[]string{"-grace", "3m"}, nil},
 	} {
 		if _, err := parseConfig(tc.args, configtest.Env(tc.env)); err == nil {
 			t.Errorf("%s: expected error", name)

@@ -39,12 +39,13 @@ type RunConfig struct {
 	Streams      int           // 0 or 1; more is an extension point, not supported yet
 	Pings        int           // latency samples, 0 = DefaultPings
 	PingInterval time.Duration // gap between ping starts; 0 = back-to-back (the Target may refuse it)
-	Grace        time.Duration // extra time per subtest over its plan, 0 = DefaultGrace
+	Grace        time.Duration // requested grace per transfer, 0 = the Target's default
+	LeaseWait    time.Duration // how long to wait for a busy Target, 0 = DefaultLeaseWait
 	DataTimeout  time.Duration // no data moved this long ends a transfer, 0 = DefaultDataTimeout
 }
 
 // Validate checks the request. Warmup + Duration is only sanity-capped by MaxDuration (1h):
-// the Target refuses a transfer longer than its own limit (400).
+// the Target's own limits are checked when the run opens its session.
 //
 //nolint:gocyclo // validation is one flat list of independent checks; splitting it hides nothing
 func (c RunConfig) Validate() error {
@@ -63,8 +64,8 @@ func (c RunConfig) Validate() error {
 		return errors.New("pings must not be negative")
 	case c.PingInterval < 0:
 		return errors.New("ping interval must not be negative")
-	case c.Grace < 0 || c.DataTimeout < 0:
-		return errors.New("grace and data timeout must not be negative")
+	case c.Grace < 0 || c.LeaseWait < 0 || c.DataTimeout < 0:
+		return errors.New("grace, lease wait and data timeout must not be negative")
 	}
 	return nil
 }
@@ -76,32 +77,11 @@ func (c RunConfig) dataTimeout() time.Duration {
 	return c.DataTimeout
 }
 
-// DefaultGrace is the extra time a subtest gets over its plan: connection setup, the last
-// write, the response, and on a slow link the data still in the socket buffers (about
-// 1-2 MB, so 10s holds down to ~3 Mbit/s, see docs/evaluation.md).
-const DefaultGrace = 10 * time.Second
-
-func (c RunConfig) grace() time.Duration {
-	if c.Grace == 0 {
-		return DefaultGrace
-	}
-	return c.Grace
-}
-
 func (c RunConfig) pings() int {
 	if c.Pings == 0 {
 		return DefaultPings
 	}
 	return c.Pings
-}
-
-// pingFloor is the least time one ping is planned with, whatever the interval: back-to-back
-// pings still take a round trip each.
-const pingFloor = 20 * time.Millisecond
-
-// LatencyPlan is the planned latency phase: pings x the interval, at least pingFloor per ping.
-func (c RunConfig) LatencyPlan() time.Duration {
-	return time.Duration(c.pings()) * max(c.PingInterval, pingFloor)
 }
 
 // Throughput is the raw result of download/upload, measured by the receiver.
@@ -146,6 +126,7 @@ func Download(ctx context.Context, client *http.Client, cfg RunConfig) (Throughp
 	if err != nil {
 		return Throughput{}, rec.finish(), stageErr(KindDownload, StageConfig, "", err)
 	}
+	setSession(req)
 
 	m := newMeter(cfg.Warmup)
 	resp, err := client.Do(req)
@@ -278,6 +259,7 @@ func Upload(ctx context.Context, client *http.Client, cfg RunConfig, payload []b
 	if err != nil {
 		return Throughput{}, rec.finish(), stageErr(KindUpload, StageConfig, "", err)
 	}
+	setSession(req)
 	req.ContentLength = -1 // unknown length, chunked
 	req.Header.Set("Content-Type", "application/octet-stream")
 

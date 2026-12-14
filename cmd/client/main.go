@@ -43,9 +43,14 @@ type Config struct {
 	DBPassFile       string
 	RandomBufferSize int
 	StartTimeout     time.Duration
-	Grace            time.Duration // extra time per subtest over its plan, 0 = measurement.DefaultGrace
+	Grace            time.Duration // requested per transfer, 0 = the Target's
 	DataTimeout      time.Duration // a transfer that moves no data this long fails
 }
+
+// defaultGrace is asked from the Target per transfer. On a slow link the data still in the
+// socket buffers after the planned duration needs seconds to drain (docs/evaluation.md):
+// the Target's own 3s default fails transfers below ~10 Mbit/s, 10s holds down to ~3 Mbit/s.
+const defaultGrace = 10 * time.Second
 
 func parseConfig(args []string, env *config.Env) (Config, error) {
 	var c Config
@@ -65,7 +70,7 @@ func parseConfig(args []string, env *config.Env) (Config, error) {
 	fs.StringVar(&c.DBPassFile, "db-password-file", env.String("DB_PASSWORD_FILE", "/run/client/password"), "file with the database password (env DB_PASSWORD_FILE)")
 	fs.IntVar(&c.RandomBufferSize, "random-buffer-size", env.Int("RANDOM_BUFFER_SIZE", measurement.DefaultRandomBufferSize), "random data repeated during transfers, in bytes; not the amount transferred (env RANDOM_BUFFER_SIZE)")
 	fs.DurationVar(&c.StartTimeout, "start-timeout", env.Duration("START_TIMEOUT", 30*time.Second), "how long to wait for the database at startup (env START_TIMEOUT)")
-	fs.DurationVar(&c.Grace, "grace", env.Duration("GRACE", measurement.DefaultGrace), "extra time per subtest over its plan, e.g. to drain a slow link (env GRACE)")
+	fs.DurationVar(&c.Grace, "grace", env.Duration("GRACE", defaultGrace), "grace per transfer asked from the target, which clamps it to its range; 0 = the target's default (env GRACE)")
 	fs.DurationVar(&c.DataTimeout, "data-timeout", env.Duration("DATA_TIMEOUT", measurement.DefaultDataTimeout), "a download or upload that moves no data this long fails (env DATA_TIMEOUT)")
 	if err := env.Err(); err != nil {
 		return c, err
@@ -119,8 +124,8 @@ func (c Config) validateLimits() error {
 		return fmt.Errorf("random buffer size %d out of range 64 KiB..64 MiB", c.RandomBufferSize)
 	case c.StartTimeout <= 0 || c.DataTimeout <= 0:
 		return errors.New("timeouts must be positive")
-	case c.Grace < 0 || c.Grace > clientsvc.MaxGrace:
-		return fmt.Errorf("grace must be 0..%v", clientsvc.MaxGrace)
+	case c.Grace < 0 || c.Grace > measurement.MaxDuration:
+		return fmt.Errorf("grace must be 0..%v", measurement.MaxDuration)
 	}
 	return nil
 }

@@ -1,7 +1,6 @@
 package clientsvc
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,13 +22,14 @@ const (
 	maxRequestBody  = 4 << 10
 	// maxSince bounds the /analytics window: a report over the whole history is Grafana's job.
 	maxSince = 90 * 24 * time.Hour
-	// maxPings is a sanity bound; the Target refuses a transfer above its own limit.
-	maxPings = 100_000
+	// Sanity bounds only: the Target checks its own limits when the run opens its session.
+	maxPings     = 100_000
+	maxLeaseWait = time.Hour
 	// maxRunTime bounds the planned time of one run: POST /runs waits for the whole run.
 	maxRunTime = 10 * time.Minute
-	// MaxGrace bounds the grace per subtest: three subtests with it leave 4 of the 10
-	// minutes of maxRunTime for the plan.
-	MaxGrace = 2 * time.Minute
+	// planGrace is the grace per subtest assumed when planning the run time (the Target
+	// grants its own, up to its max grace).
+	planGrace = 10 * time.Second
 )
 
 // RunRequest is the body of POST /runs. Durations use Go syntax ("5s", "500ms").
@@ -40,7 +40,10 @@ type RunRequest struct {
 	Warmup   string             `json:"warmup,omitempty"`   // default 0
 	Pings    int                `json:"pings,omitempty"`    // default 10
 	// gap between ping starts; "" = DefaultPingInterval (100ms), "0s" = back-to-back
+	// (accepted only by a Target started with -min-ping-interval 0)
 	PingInterval string `json:"ping_interval,omitempty"`
+	// how long the run waits for a busy Target, default 2m
+	LeaseWait string `json:"lease_wait,omitempty"`
 }
 
 // TargetInfo is one entry of GET /targets.
@@ -92,11 +95,22 @@ func (s *Service) postRun(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.running.Unlock()
 	// the response comes after the whole run: extend the server's write timeout for it
-	if derr := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(plannedTime(j) + time.Minute)); derr != nil {
+	wait := j.cfg.LeaseWait
+	if wait == 0 {
+		wait = measurement.DefaultLeaseWait
+	}
+	if derr := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait + plannedTime(j) + time.Minute)); derr != nil {
 		s.log.Warn("write deadline", "err", derr)
 	}
 
-	if j.id, err = s.createRun(r.Context(), j); err != nil {
+	dctx, cancel := db(r.Context())
+	j.id, err = s.opt.Store.CreateRun(dctx, store.NewRun{
+		ClientName: s.opt.Name, TargetName: j.target.Name, TargetURI: j.target.URI, Tests: j.tests,
+		Duration: j.cfg.Duration, Warmup: j.cfg.Warmup, Streams: 1, Pings: j.cfg.Pings,
+		PingInterval: j.cfg.PingInterval,
+	})
+	cancel()
+	if err != nil {
 		s.dbError(w, "create run", err)
 		return
 	}
@@ -105,7 +119,7 @@ func (s *Service) postRun(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, "run", err)
 		return
 	}
-	dctx, cancel := db(r.Context())
+	dctx, cancel = db(r.Context())
 	defer cancel()
 	run, err := s.opt.Store.GetRun(dctx, j.id)
 	if err != nil {
@@ -116,43 +130,14 @@ func (s *Service) postRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, run)
 }
 
-// createRun inserts the 'queued' run of j. An error that came after the COMMIT is not an
-// error: the run exists and must be measured.
-func (s *Service) createRun(ctx context.Context, j job) (int64, error) {
-	dctx, cancel := db(ctx)
-	id, err := s.opt.Store.CreateRun(dctx, store.NewRun{
-		ClientName: s.opt.Name, TargetName: j.target.Name, TargetURI: j.target.URI, Tests: j.tests,
-		Duration: j.cfg.Duration, Warmup: j.cfg.Warmup, Streams: 1, Pings: j.cfg.Pings,
-		PingInterval: j.cfg.PingInterval,
-	})
-	cancel()
-	if err != nil && id != 0 && s.committedAnyway(id) {
-		s.log.Warn("create run reported an error but committed", "run_id", id, "err", err)
-		err = nil
-	}
-	return id, err
-}
-
-// committedAnyway checks whether run id exists after CreateRun failed: the error may have come
-// after the COMMIT (timeout, dropped connection). Then the run must be measured, not left
-// 'queued' forever. A failed check counts as not committed; such a row is swept on restart.
-func (s *Service) committedAnyway(id int64) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
-	defer cancel()
-	_, err := s.opt.Store.GetRun(ctx, id)
-	return err == nil
-}
-
-// plannedTime is how long run j should take: its latency phase and transfers, each plus grace.
+// plannedTime is how long run j should take once it holds the Target: its latency phase and
+// transfers, each plus grace. The wait for a busy Target (lease_wait) comes on top.
 func plannedTime(j job) time.Duration {
-	grace := j.cfg.Grace
-	if grace == 0 {
-		grace = measurement.DefaultGrace
-	}
+	grace := max(j.cfg.Grace, planGrace)
 	var d time.Duration
 	for _, k := range j.tests {
 		if k == measurement.KindLatency {
-			d += j.cfg.LatencyPlan() + grace
+			d += time.Duration(j.cfg.Pings)*j.cfg.PingInterval + grace
 		} else {
 			d += j.cfg.Warmup + j.cfg.Duration + grace
 		}
@@ -193,6 +178,7 @@ func (s *Service) runConfig(t Target, req RunRequest) (measurement.RunConfig, er
 		{"duration", req.Duration, &cfg.Duration},
 		{"warmup", req.Warmup, &cfg.Warmup},
 		{"ping_interval", req.PingInterval, &cfg.PingInterval},
+		{"lease_wait", req.LeaseWait, &cfg.LeaseWait},
 	} {
 		if err := parseDurationField(f.name, f.value, f.dst); err != nil {
 			return measurement.RunConfig{}, err
@@ -214,6 +200,9 @@ func (s *Service) runConfig(t Target, req RunRequest) (measurement.RunConfig, er
 func checkRunLimits(req RunRequest, cfg measurement.RunConfig) error {
 	if req.PingInterval != "" && (cfg.PingInterval < 0 || cfg.PingInterval > measurement.MaxDuration) {
 		return fmt.Errorf("ping_interval must be 0..%v", measurement.MaxDuration)
+	}
+	if req.LeaseWait != "" && (cfg.LeaseWait <= 0 || cfg.LeaseWait > maxLeaseWait) {
+		return fmt.Errorf("lease_wait must be positive and <= %v", maxLeaseWait)
 	}
 	if cfg.Pings > maxPings {
 		return fmt.Errorf("pings must be <= %d", maxPings)

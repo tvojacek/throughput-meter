@@ -127,14 +127,20 @@ func startPlain(t testing.TB, payload []byte) *httptest.Server {
 	return srv
 }
 
-// testLimits are the limits of the test Targets.
-func testLimits() Limits { return DefaultLimits() }
+// testLimits are DefaultLimits that accept back-to-back pings (RunConfig.PingInterval 0).
+func testLimits() Limits {
+	l := DefaultLimits()
+	l.MinPingInterval = 0
+	return l
+}
 
-// startTarget serves the full Target (what Run talks to).
+// startTarget serves the full Target with sessions (what Run talks to).
 func startTarget(t testing.TB, payload []byte, lim Limits) (*httptest.Server, *Target) {
 	t.Helper()
 	tg := NewTarget(payload, lim)
-	srv := httptest.NewServer(tg.Handler())
+	srv := httptest.NewUnstartedServer(tg.Handler())
+	srv.Config.ConnContext = tg.ConnContext
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv, tg
 }

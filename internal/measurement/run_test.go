@@ -98,12 +98,14 @@ func TestRunCancelledStopsBeforeNext(t *testing.T) {
 	payload := testPayload(t)
 	tg := NewTarget(payload, testLimits())
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == pathDownload {
 			cancel() // latency is done, download is starting
 		}
 		tg.Handler().ServeHTTP(w, r)
 	}))
+	srv.Config.ConnContext = tg.ConnContext
+	srv.Start()
 	defer srv.Close()
 	res, err := Run(ctx, NewClient(nil), RunConfig{BaseURL: srv.URL, Duration: time.Second, Pings: 1}, payload, nil)
 	if !errors.Is(err, context.Canceled) {
@@ -169,12 +171,14 @@ func TestRunCancelledInLastSubtest(t *testing.T) {
 	tg := NewTarget(payload, testLimits())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/upload" {
 			cancel() // download is done, upload is starting
 		}
 		tg.Handler().ServeHTTP(w, r)
 	}))
+	srv.Config.ConnContext = tg.ConnContext
+	srv.Start()
 	defer srv.Close()
 	cfg := RunConfig{BaseURL: srv.URL, Duration: 200 * time.Millisecond}
 	res, err := Run(ctx, NewClient(nil), cfg, payload, []Kind{KindDownload, KindUpload})
@@ -186,21 +190,5 @@ func TestRunCancelledInLastSubtest(t *testing.T) {
 	}
 	if u, ok := res.Get(KindUpload); !ok || u.Err == nil {
 		t.Fatalf("upload should be canceled, got %+v", res.Tests)
-	}
-}
-
-// The latency plan gives every ping at least pingFloor: back-to-back pings still take an RTT.
-func TestLatencyPlan(t *testing.T) {
-	for _, tc := range []struct {
-		cfg  RunConfig
-		want time.Duration
-	}{
-		{RunConfig{Pings: 1000}, 1000 * pingFloor},
-		{RunConfig{Pings: 10, PingInterval: time.Second}, 10 * time.Second},
-		{RunConfig{PingInterval: 100 * time.Millisecond}, DefaultPings * 100 * time.Millisecond},
-	} {
-		if got := tc.cfg.LatencyPlan(); got != tc.want {
-			t.Errorf("%+v: %v, want %v", tc.cfg, got, tc.want)
-		}
 	}
 }

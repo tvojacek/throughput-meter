@@ -1,6 +1,7 @@
 // Command target is the Target service: the counterpart of the speed test.
-// It serves GET /ping, GET /download and POST /upload over mutual TLS.
-// One transfer runs at a time (another one gets 429). It has no database and no state.
+// It serves POST/DELETE /session, GET /ping, GET /download and POST /upload over mutual TLS.
+// One run at a time holds the Target through a session (others get 429). It has no database;
+// its only state is the current session, in memory.
 package main
 
 import (
@@ -41,7 +42,15 @@ func parseConfig(args []string, env *config.Env) (Config, error) {
 	fs.IntVar(&c.RandomBufferSize, "random-buffer-size", env.Int("RANDOM_BUFFER_SIZE", measurement.DefaultRandomBufferSize), "random data repeated during transfers, in bytes; not the amount transferred (env RANDOM_BUFFER_SIZE)")
 	fs.DurationVar(&c.ShutdownTimeout, "shutdown-timeout", env.Duration("SHUTDOWN_TIMEOUT", 5*time.Second), "graceful shutdown limit (env SHUTDOWN_TIMEOUT)")
 	def := measurement.DefaultLimits()
-	fs.DurationVar(&c.Limits.MaxDuration, "max-duration", env.Duration("MAX_DURATION", def.MaxDuration), "limit of one transfer, warm-up included (env MAX_DURATION)")
+	l := &c.Limits
+	fs.DurationVar(&l.MinPingInterval, "min-ping-interval", env.Duration("MIN_PING_INTERVAL", def.MinPingInterval), "shortest gap between pings of a session, 0 allows back-to-back (env MIN_PING_INTERVAL)")
+	fs.IntVar(&l.MaxPings, "max-pings", env.Int("MAX_PINGS", def.MaxPings), "timed pings per session (env MAX_PINGS)")
+	fs.DurationVar(&l.MaxLatency, "max-latency", env.Duration("MAX_LATENCY", def.MaxLatency), "limit of the whole latency phase (env MAX_LATENCY)")
+	fs.DurationVar(&l.MaxDuration, "max-duration", env.Duration("MAX_DURATION", def.MaxDuration), "limit of one transfer, warm-up included (env MAX_DURATION)")
+	fs.DurationVar(&l.Grace, "grace", env.Duration("GRACE", def.Grace), "default grace per transfer, also the minimum (env GRACE)")
+	fs.DurationVar(&l.MaxGrace, "max-grace", env.Duration("MAX_GRACE", def.MaxGrace), "largest grace a client may ask for (env MAX_GRACE)")
+	fs.DurationVar(&l.IdleTimeout, "idle-timeout", env.Duration("SESSION_IDLE_TIMEOUT", def.IdleTimeout), "session ends after this long without a request in progress (env SESSION_IDLE_TIMEOUT)")
+	fs.DurationVar(&l.Drain, "drain", env.Duration("SESSION_DRAIN", def.Drain), "after an abnormal session end, wait this long before the next session (env SESSION_DRAIN)")
 	if err := env.Err(); err != nil {
 		return c, err
 	}
@@ -67,8 +76,9 @@ func (c Config) Validate() error {
 }
 
 // newServer sets timeouts: headers must come quickly, a transfer may take up to
-// max duration + the upload grace (the handler cuts it first; these only catch a stuck one),
-// idle keep-alive connections are closed after a minute.
+// max duration + max grace (the session cuts it first; these only catch a stuck handler),
+// idle keep-alive connections are closed after a minute, or after max latency when that is
+// longer (a ping interval can be that long and pings share one connection).
 func newServer(c Config, t *measurement.Target, tlsCfg mtls.Config) (*http.Server, error) {
 	srvTLS, err := mtls.ServerConfig(tlsCfg)
 	if err != nil {
@@ -77,12 +87,13 @@ func newServer(c Config, t *measurement.Target, tlsCfg mtls.Config) (*http.Serve
 	return &http.Server{
 		Addr:              c.Listen,
 		Handler:           t.Handler(),
+		ConnContext:       t.ConnContext, // a session resets its own connections
 		TLSConfig:         srvTLS,
 		Protocols:         mtls.ServerProtocols(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       c.Limits.MaxRequest() + 5*time.Second,
 		WriteTimeout:      c.Limits.MaxRequest() + 5*time.Second,
-		IdleTimeout:       time.Minute,
+		IdleTimeout:       max(time.Minute, c.Limits.MaxLatency),
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
 	}, nil
