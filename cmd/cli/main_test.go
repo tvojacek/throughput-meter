@@ -49,7 +49,7 @@ func TestRunRequiresTarget(t *testing.T) {
 	defer srv.Close()
 	a := &apiClient{base: srv.URL, http: srv.Client(), timeout: time.Second}
 	var out bytes.Buffer
-	if err := a.runCmd(&out, []string{"-duration", "1s"}); err == nil || err.Error() != "-target is required (list targets with: cli targets)" {
+	if err := a.runCmd(&out, []string{"-wait"}); err == nil || err.Error() != "-target is required (list targets with: cli targets)" {
 		t.Fatalf("err %v", err)
 	}
 	if hit {
@@ -63,14 +63,11 @@ func TestRunRequiresTarget(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		posted = string(b)
-		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, `{"id":1,"status":"succeeded"}`)
+		w.WriteHeader(http.StatusAccepted)
+		io.WriteString(w, `{"id":1,"status":"queued"}`)
 	})
 	if err := a.runCmd(&out, []string{flagTarget, "b"}); err != nil || !strings.Contains(posted, `"target":"b"`) {
 		t.Fatalf("explicit: err %v, posted %s", err, posted)
-	}
-	if !strings.Contains(out.String(), `"status":"succeeded"`) {
-		t.Fatalf("the finished run is not printed: %s", out.String())
 	}
 }
 
@@ -114,6 +111,34 @@ func TestResponseTooLarge(t *testing.T) {
 	})
 	if data, err := a.do(http.MethodGet, "/analytics", nil); err != nil || len(data) != maxResponse {
 		t.Fatalf("exactly the limit: %d bytes, err %v", len(data), err)
+	}
+}
+
+// -wait-timeout also bounds a GET in progress (not only the time between polls).
+func TestWaitTimeoutBoundsSlowGet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"id":7,"status":"queued"}`)
+		default: // a GET that hangs longer than -wait-timeout
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			io.WriteString(w, `{"status":"succeeded"}`)
+		}
+	}))
+	defer srv.Close()
+	a := &apiClient{base: srv.URL, http: srv.Client(), timeout: 10 * time.Second}
+	var out bytes.Buffer
+	start := time.Now()
+	err := a.runCmd(&out, []string{flagTarget, "t", "-wait", "-wait-timeout", "300ms"})
+	if err == nil || !strings.Contains(err.Error(), "still queued") {
+		t.Fatalf("err %v, out %s", err, out.String())
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("waited %v, want about 300ms", d)
 	}
 }
 

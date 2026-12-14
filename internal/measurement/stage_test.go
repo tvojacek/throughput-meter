@@ -134,7 +134,7 @@ func TestStageTLS(t *testing.T) {
 func wantRunStage(t *testing.T, client *http.Client, base string, stage Stage) {
 	t.Helper()
 	cfg := RunConfig{BaseURL: base, Duration: 100 * time.Millisecond, LeaseWait: 500 * time.Millisecond}
-	res, err := Run(context.Background(), client, cfg, testPayload(t), nil)
+	res, err := Run(context.Background(), client, cfg, testPayload(t), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

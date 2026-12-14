@@ -22,20 +22,21 @@ func TestParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
-	if c.DBHost != "db" || c.StartTimeout != 30*time.Second ||
+	if c.DBHost != "db" || c.QueueSize != 10 || c.DrainTimeout != 10*time.Second ||
 		c.Grace != defaultGrace || c.DataTimeout != measurement.DefaultDataTimeout {
 		t.Fatalf("defaults %+v", c)
 	}
-	c, err = parseConfig([]string{"-db-port", "6000"}, configtest.Env(map[string]string{"DB_PORT": "5000", "DB_HOST": "pg"}))
-	if err != nil || c.DBPort != 6000 || c.DBHost != "pg" {
+	c, err = parseConfig([]string{"-queue-size", "3"}, configtest.Env(map[string]string{"QUEUE_SIZE": "5", "DB_HOST": "pg"}))
+	if err != nil || c.QueueSize != 3 || c.DBHost != "pg" {
 		t.Fatalf("%+v %v", c, err)
 	}
 	for name, tc := range map[string]struct {
 		args []string
 		env  map[string]string
 	}{
-		"invalid env int":      {nil, map[string]string{"DB_PORT": "ten"}},
-		"invalid env duration": {nil, map[string]string{"START_TIMEOUT": "10"}},
+		"invalid env int":      {nil, map[string]string{"QUEUE_SIZE": "ten"}},
+		"invalid env duration": {nil, map[string]string{"DRAIN_TIMEOUT": "10"}},
+		"queue zero":           {[]string{"-queue-size", "0"}, nil},
 		"bad port":             {[]string{"-db-port", "70000"}, nil},
 		"no targets":           {[]string{"-targets", ""}, nil},
 		"no api cert":          {[]string{"-api-cert", ""}, nil},
@@ -149,7 +150,9 @@ func testInputsConfig(t *testing.T) Config {
 		DBName:           "speedtest",
 		DBUser:           "throughput_client",
 		DBPassFile:       pw,
+		QueueSize:        10,
 		RandomBufferSize: 64 * 1024,
+		DrainTimeout:     10 * time.Second,
 		StartTimeout:     30 * time.Second,
 		DataTimeout:      measurement.DefaultDataTimeout,
 	}

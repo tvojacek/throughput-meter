@@ -544,7 +544,7 @@ func TestRun(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := Run(ctx, NewClient(nil), cfg, payload, tc.kinds)
+			res, err := Run(ctx, NewClient(nil), cfg, payload, tc.kinds, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -570,12 +570,12 @@ func TestRunInvalidRequest(t *testing.T) {
 		"duplicate": {KindUpload, KindUpload},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Run(context.Background(), NewClient(nil), cfg, nil, kinds); err == nil {
+			if _, err := Run(context.Background(), NewClient(nil), cfg, nil, kinds, nil); err == nil {
 				t.Fatal("expected error")
 			}
 		})
 	}
-	if _, err := Run(context.Background(), NewClient(nil), RunConfig{}, nil, nil); err == nil {
+	if _, err := Run(context.Background(), NewClient(nil), RunConfig{}, nil, nil, nil); err == nil {
 		t.Fatal("invalid config: expected error")
 	}
 }
@@ -592,7 +592,7 @@ func TestRunPartial(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	res, err := Run(context.Background(), NewClient(nil), RunConfig{BaseURL: srv.URL, Duration: 200 * time.Millisecond, Pings: 3}, payload, nil)
+	res, err := Run(context.Background(), NewClient(nil), RunConfig{BaseURL: srv.URL, Duration: 200 * time.Millisecond, Pings: 3}, payload, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

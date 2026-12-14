@@ -1,7 +1,7 @@
 // Command cli controls the Client service over its mTLS API.
 //
 //	cli targets
-//	cli run -target name [-tests latency,download,upload] [-duration 5s] [-warmup 1s] [-pings 10] [-ping-interval 100ms] [-lease-wait 2m]
+//	cli run -target name [-tests latency,download,upload] [-duration 5s] [-warmup 1s] [-pings 10] [-ping-interval 100ms] [-lease-wait 2m] [-wait [-wait-timeout 15m]]
 //	cli get <id>
 //	cli list [-limit 20]
 //	cli stats [-since 24h] [-target name] [-bucket 1h] [-top 3]
@@ -32,7 +32,7 @@ const usage = `usage: cli [global flags] <command> [flags]
 
 commands:
   targets                 list allowlisted targets
-  run                     run a test and print it (-target, -tests, -duration, -warmup, -pings, -ping-interval, -lease-wait)
+  run                     queue a run (-target, -tests, -duration, -warmup, -pings, -ping-interval, -lease-wait, -wait)
   get <id>                show a run with its subtests
   list                    latest runs (-limit)
   stats                   analytics (-since, -target, -bucket, -top)
@@ -285,6 +285,8 @@ func (a *apiClient) runCmd(out io.Writer, args []string) error {
 	// a string, not a duration flag: unset (server default) and "0s" (back-to-back) differ
 	pingInterval := f.String("ping-interval", "", "gap between pings, e.g. 100ms; 0s = back-to-back if the target allows it (default: server default)")
 	leaseWait := f.Duration("lease-wait", 0, "how long the run waits for a busy target (0 = server default, 2m)")
+	wait := f.Bool("wait", false, "poll until the run finishes, then print it")
+	waitTimeout := f.Duration("wait-timeout", 15*time.Minute, "with -wait: give up after this long (queue wait included)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -294,6 +296,9 @@ func (a *apiClient) runCmd(out io.Writer, args []string) error {
 	if *target == "" {
 		return errors.New("-target is required (list targets with: cli targets)")
 	}
+	if *waitTimeout <= 0 {
+		return errors.New("wait-timeout must be positive")
+	}
 	req, err := buildRunRequest(runFlags{
 		target: *target, tests: *tests, duration: *duration, warmup: *warmup,
 		pings: *pings, pingInterval: *pingInterval, leaseWait: *leaseWait,
@@ -301,15 +306,20 @@ func (a *apiClient) runCmd(out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
-	// the API answers after the whole run (at most 10 minutes planned), the wait for a busy
-	// target included
-	long := *a
-	long.timeout = max(a.timeout, runTimeout+max(*leaseWait, 2*time.Minute))
-	return long.print(out, http.MethodPost, "/runs", req)
+	data, err := a.do(http.MethodPost, "/runs", req)
+	if err != nil {
+		return err
+	}
+	if !*wait {
+		_, err = out.Write(data)
+		return err
+	}
+	var acc struct{ ID int64 }
+	if err := json.Unmarshal(data, &acc); err != nil {
+		return err
+	}
+	return a.waitRun(out, acc.ID, *waitTimeout)
 }
-
-// runTimeout is how long `cli run` waits for the response: the API's longest run plus margin.
-const runTimeout = 12 * time.Minute
 
 // runFlags are the values of `cli run` after parsing.
 type runFlags struct {
@@ -343,4 +353,39 @@ func buildRunRequest(f runFlags) (map[string]any, error) {
 		req["tests"] = strings.Split(f.tests, ",")
 	}
 	return req, nil
+}
+
+// waitRun polls GET /runs/<id> until the run is no longer queued or running, then prints it.
+// One deadline covers the whole wait, including a GET in progress.
+func (a *apiClient) waitRun(out io.Writer, id int64, timeout time.Duration) error {
+	path := "/runs/" + strconv.FormatInt(id, 10)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	stillWaiting := func(status string) error {
+		return fmt.Errorf("run %d still %s after %v (check later: cli get %d)", id, status, timeout, id)
+	}
+	status := "queued"
+	for {
+		data, err := a.doCtx(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			if ctx.Err() != nil {
+				return stillWaiting(status)
+			}
+			return err
+		}
+		var r struct{ Status string }
+		if err = json.Unmarshal(data, &r); err != nil {
+			return err
+		}
+		if r.Status != "queued" && r.Status != "running" {
+			_, err = out.Write(data)
+			return err
+		}
+		status = r.Status
+		select {
+		case <-ctx.Done():
+			return stillWaiting(status)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }

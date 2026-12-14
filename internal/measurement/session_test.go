@@ -578,28 +578,33 @@ func TestTargetProtectsLatency(t *testing.T) {
 // The session holds the Target between subtests: another client cannot get in.
 func TestRunHoldsTargetForWholeRun(t *testing.T) {
 	payload := testPayload(t)
-	srv, tg := startTarget(t, payload, DefaultLimits())
-	// between subtests, when the next one starts, another client asks for a session
+	srv, _ := startTarget(t, payload, DefaultLimits())
+	cfg := RunConfig{BaseURL: srv.URL, Duration: 100 * time.Millisecond, Pings: 2, PingInterval: 20 * time.Millisecond}
+	events := make(chan Event)
 	var busy []int
-	probe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == pathDownload || r.URL.Path == "/upload" {
-			body, _ := json.Marshal(latencyOnly)
-			resp, err := postCtx(r.Context(), http.DefaultClient, srv.URL+"/session", "application/json", bytes.NewReader(body))
-			if err != nil {
-				t.Error(err)
-				busy = append(busy, 0)
-			} else {
-				busy = append(busy, resp.StatusCode)
-				resp.Body.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for e := range events {
+			// between subtests; after the last one Run closes the session
+			// not postSession: t.Fatal here would end the goroutine without the ack and hang Run
+			if e.Phase == Finished && e.Kind != KindUpload {
+				body, _ := json.Marshal(latencyOnly)
+				resp, err := postCtx(t.Context(), http.DefaultClient, srv.URL+"/session", "application/json", bytes.NewReader(body))
+				if err != nil {
+					t.Error(err)
+					busy = append(busy, 0)
+				} else {
+					busy = append(busy, resp.StatusCode)
+					resp.Body.Close()
+				}
 			}
+			e.Ack()
 		}
-		tg.Handler().ServeHTTP(w, r)
-	}))
-	probe.Config.ConnContext = tg.ConnContext
-	probe.Start()
-	defer probe.Close()
-	cfg := RunConfig{BaseURL: probe.URL, Duration: 100 * time.Millisecond, Pings: 2, PingInterval: 20 * time.Millisecond}
-	res, err := Run(context.Background(), NewClient(nil), cfg, payload, nil)
+	}()
+	res, err := Run(context.Background(), NewClient(nil), cfg, payload, nil, events)
+	close(events)
+	<-done
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +652,7 @@ func TestRunWithoutSession(t *testing.T) {
 				defer closeSession(NewClient(nil), srv.URL, g.Token, false)
 			}
 			tc.cfg.BaseURL = srv.URL
-			res, err := Run(context.Background(), NewClient(nil), tc.cfg, payload, nil)
+			res, err := Run(context.Background(), NewClient(nil), tc.cfg, payload, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -689,7 +694,7 @@ func TestRunRetriesLostSessionGrant(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cfg := RunConfig{BaseURL: srv.URL, Duration: 100 * time.Millisecond, LeaseWait: 5 * time.Second}
-	res, err := Run(context.Background(), NewClient(nil), cfg, payload, []Kind{KindDownload})
+	res, err := Run(context.Background(), NewClient(nil), cfg, payload, []Kind{KindDownload}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -780,7 +785,7 @@ func TestCloseDuringTransferResetsAndDrains(t *testing.T) {
 	handlerDone := make(chan time.Time, 1)
 	h := tg.Handler()
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == pathDownload {
+		if r.URL.Path == "/download" {
 			defer func() { handlerDone <- time.Now() }()
 		}
 		h.ServeHTTP(w, r)

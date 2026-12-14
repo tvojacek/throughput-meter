@@ -29,7 +29,8 @@ import (
 type fakeStore struct {
 	mu       sync.Mutex
 	createEr error
-	startErr error
+	lostAck  error         // CreateRun commits the run but returns this error (lost COMMIT response)
+	block    chan struct{} // CreateRun waits for it to close (nil = no wait)
 	sweepErr error
 	finErr   error // returned for every Finished event (e.g. a permanent DB error)
 	runs     map[int64]*fakeRun
@@ -45,6 +46,9 @@ type fakeRun struct {
 func newFakeStore() *fakeStore { return &fakeStore{runs: map[int64]*fakeRun{}} }
 
 func (f *fakeStore) CreateRun(_ context.Context, r store.NewRun) (int64, error) {
+	if f.block != nil {
+		<-f.block
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createEr != nil {
@@ -52,15 +56,12 @@ func (f *fakeStore) CreateRun(_ context.Context, r store.NewRun) (int64, error) 
 	}
 	f.nextID++
 	f.runs[f.nextID] = &fakeRun{req: r, status: jobQueued}
-	return f.nextID, nil
+	return f.nextID, f.lostAck
 }
 
 func (f *fakeStore) StartRun(_ context.Context, id int64) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.startErr != nil {
-		return false, f.startErr
-	}
 	r := f.runs[id]
 	if r == nil || r.status != jobQueued {
 		return false, nil
@@ -102,7 +103,7 @@ func (f *fakeStore) WriteEvent(_ context.Context, id int64, ev measurement.Event
 	if done == len(r.req.Tests) {
 		switch {
 		case ok == done:
-			r.status = statusOK
+			r.status = "succeeded"
 		case ok > 0:
 			r.status = "partial"
 		default:
@@ -171,7 +172,7 @@ func loadCA(t *testing.T, dir, ca, cert, key string) mtls.Config {
 	return c
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T, queue int, worker bool) *env {
 	t.Helper()
 	dir := t.TempDir()
 	bundle, err := pki.Issue(pki.Set{
@@ -213,7 +214,7 @@ func newEnv(t *testing.T) *env {
 	}
 	fs := newFakeStore()
 	svc, err := New(Options{
-		Name: nameClient, Store: fs, Payload: payload, Log: quiet,
+		Name: nameClient, Store: fs, Payload: payload, QueueSize: queue, Log: quiet,
 		Targets: []Target{{Name: nameTarget, URI: tsrv.URL, HTTP: measurement.NewClient(ct)}},
 	})
 	if err != nil {
@@ -228,6 +229,13 @@ func newEnv(t *testing.T) *env {
 	api.Config.ErrorLog = slog.NewLogLogger(quiet.Handler(), slog.LevelError)
 	api.StartTLS()
 	t.Cleanup(api.Close)
+
+	if worker {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { svc.Worker(ctx, context.Background()); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+	}
 
 	mtlsClient := func(cert, key string) *http.Client {
 		c := loadCA(t, dir, pki.APICAFile, cert, key)
@@ -255,18 +263,24 @@ func (e *env) post(t *testing.T, body string) (int, map[string]any) {
 	return resp.StatusCode, out
 }
 
-// End to end in process: API user -> Client API -> Target, results -> store, run in the response.
+// End to end in process: API user -> Client API -> queue -> worker -> Target, events -> store.
 func TestEndToEnd(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, 2, true)
 	status, out := e.post(t, `{"target":"target","duration":"200ms","warmup":"100ms","pings":3}`)
-	if status != http.StatusCreated {
+	if status != http.StatusAccepted {
 		t.Fatalf("status %d %v", status, out)
 	}
-	if out["status"] != statusOK {
-		t.Fatalf("response %v", out)
+	id := int64(out["id"].(float64))
+
+	deadline := time.Now().Add(10 * time.Second)
+	for e.store.run(id).status == jobQueued || e.store.run(id).status == jobRunning {
+		if time.Now().After(deadline) {
+			t.Fatal("run did not finish")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	r := e.store.run(int64(out["id"].(float64)))
-	if r.status != statusOK {
+	r := e.store.run(id)
+	if r.status != "succeeded" {
 		t.Fatalf("status %q, events %+v", r.status, r.events)
 	}
 	if len(r.events) != 6 {
@@ -301,7 +315,7 @@ func TestEndToEnd(t *testing.T) {
 }
 
 func TestPostRunValidation(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, 1, false)
 	for name, body := range map[string]string{
 		"unknown target":    `{"target":"evil"}`,
 		"bad duration":      `{"target":"target","duration":"5"}`,
@@ -314,7 +328,6 @@ func TestPostRunValidation(t *testing.T) {
 		"negative interval": `{"target":"target","ping_interval":"-1ms"}`,
 		"interval too long": `{"target":"target","ping_interval":"61m"}`,
 		"too many pings":    `{"target":"target","pings":100001}`,
-		"run too long":      `{"target":"target","tests":["latency"],"pings":1000,"ping_interval":"1s"}`,
 		"bad lease wait":    `{"target":"target","lease_wait":"5"}`,
 		"zero lease wait":   `{"target":"target","lease_wait":"0s"}`,
 		"lease wait long":   `{"target":"target","lease_wait":"61m"}`,
@@ -327,22 +340,18 @@ func TestPostRunValidation(t *testing.T) {
 			}
 		})
 	}
-	if len(e.store.runs) != 0 {
-		t.Fatalf("%d runs stored, want 0", len(e.store.runs))
-	}
 }
 
 // ping_interval: unset -> default, "0s" is kept as an explicit 0 (back-to-back).
 func TestPostRunPingInterval(t *testing.T) {
-	e := newEnv(t)
-	for interval, want := range map[string]time.Duration{
-		``:                         measurement.DefaultPingInterval,
-		`,"ping_interval":"0s"`:    0,
-		`,"ping_interval":"250ms"`: 250 * time.Millisecond,
+	e := newEnv(t, 3, false)
+	for body, want := range map[string]time.Duration{
+		`{"target":"target"}`:                         measurement.DefaultPingInterval,
+		`{"target":"target","ping_interval":"0s"}`:    0,
+		`{"target":"target","ping_interval":"250ms"}`: 250 * time.Millisecond,
 	} {
-		body := `{"target":"target","tests":["latency"],"pings":2` + interval + `}`
 		status, out := e.post(t, body)
-		if status != http.StatusCreated {
+		if status != http.StatusAccepted {
 			t.Fatalf("%s: status %d %v", body, status, out)
 		}
 		if got := e.store.run(int64(out["id"].(float64))).req.PingInterval; got != want {
@@ -351,35 +360,68 @@ func TestPostRunPingInterval(t *testing.T) {
 	}
 }
 
-// A run in progress -> 409 and nothing stored; DB down -> 503 and the next run works.
-func TestPostRunBusyAndDB(t *testing.T) {
-	e := newEnv(t)
-	const quick = `{"target":"target","tests":["latency"],"pings":1}`
-	e.svc.running.Lock() // as if another run were in progress
-	if status, _ := e.post(t, quick); status != http.StatusConflict {
-		t.Fatalf("busy: %d, want 409", status)
+// Queue full -> 409 and nothing stored; DB down -> 503 and the slot is released.
+func TestPostRunQueueAndDB(t *testing.T) {
+	e := newEnv(t, 1, false) // no worker: the queue never drains
+	if status, _ := e.post(t, `{"target":"target"}`); status != http.StatusAccepted {
+		t.Fatalf("first: %d", status)
 	}
-	e.svc.running.Unlock()
-	if len(e.store.runs) != 0 {
-		t.Fatalf("%d runs stored, want 0", len(e.store.runs))
+	if status, _ := e.post(t, `{"target":"target"}`); status != http.StatusConflict {
+		t.Fatalf("second: %d, want 409", status)
+	}
+	if len(e.store.runs) != 1 {
+		t.Fatalf("%d runs stored, want 1", len(e.store.runs))
 	}
 
-	e.store.mu.Lock()
-	e.store.createEr = errors.New("connection refused")
-	e.store.mu.Unlock()
-	if status, _ := e.post(t, quick); status != http.StatusServiceUnavailable {
+	e2 := newEnv(t, 1, false)
+	e2.store.createEr = errors.New("connection refused")
+	if status, _ := e2.post(t, `{"target":"target"}`); status != http.StatusServiceUnavailable {
 		t.Fatalf("db down: %d, want 503", status)
 	}
-	e.store.mu.Lock()
-	e.store.createEr = nil
-	e.store.mu.Unlock()
-	if status, _ := e.post(t, quick); status != http.StatusCreated {
-		t.Fatalf("after 503: %d", status)
+	e2.store.createEr = nil
+	if status, _ := e2.post(t, `{"target":"target"}`); status != http.StatusAccepted {
+		t.Fatalf("slot not released after 503: %d", status)
+	}
+
+	// the insert committed but its answer was lost: the run is found by id and queued
+	e3 := newEnv(t, 2, false)
+	e3.store.lostAck = errors.New("timeout after commit")
+	if status, _ := e3.post(t, `{"target":"target"}`); status != http.StatusAccepted {
+		t.Fatalf("committed run: %d, want 202", status)
+	}
+	if len(e3.svc.queue) != 1 {
+		t.Fatalf("%d jobs queued, want 1", len(e3.svc.queue))
+	}
+}
+
+// The shutdown sweep waits for an insert still in progress, so it sees the row.
+func TestWaitCreates(t *testing.T) {
+	e := newEnv(t, 2, false)
+	e.store.block = make(chan struct{})
+	posted := make(chan int)
+	go func() { status, _ := e.post(t, `{"target":"target"}`); posted <- status }()
+	time.Sleep(100 * time.Millisecond) // the handler is now blocked inside CreateRun
+	done := make(chan struct{})
+	go func() { e.svc.WaitCreates(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("WaitCreates returned while an insert is in progress")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(e.store.block)
+	<-done
+	if status := <-posted; status != http.StatusAccepted {
+		t.Fatalf("post: %d", status)
+	}
+	// after it, inserts are refused: they would commit after the sweep
+	e.store.block = nil
+	if status, _ := e.post(t, `{"target":"target"}`); status != http.StatusServiceUnavailable {
+		t.Fatalf("post after WaitCreates: %d, want 503", status)
 	}
 }
 
 func TestGetEndpoints(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, 1, false)
 	for path, want := range map[string]int{
 		"/runs/999":                 http.StatusNotFound,
 		"/runs/x":                   http.StatusBadRequest,
@@ -405,7 +447,7 @@ func TestGetEndpoints(t *testing.T) {
 // Only API user certificates of the API CA may call the API: a target certificate or a
 // measurement client certificate (other CA) is rejected in the TLS handshake.
 func TestAPIRequiresClientCertificate(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, 1, false)
 	if resp, err := getCtx(t.Context(), e.target, e.api.URL+"/targets"); err == nil {
 		resp.Body.Close()
 		t.Fatal("target certificate accepted as API client")
@@ -426,7 +468,7 @@ func TestAPIRequiresClientCertificate(t *testing.T) {
 func TestSweepError(t *testing.T) {
 	fs := newFakeStore()
 	fs.sweepErr = errors.New("db down")
-	svc, err := New(Options{Name: nameClient, Store: fs, Payload: []byte{1}, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	svc, err := New(Options{Name: nameClient, Store: fs, Payload: []byte{1}, QueueSize: 1, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Targets: []Target{{Name: nameTarget, URI: "https://target:1", HTTP: http.DefaultClient}}})
 	if err != nil {
 		t.Fatal(err)
@@ -440,32 +482,25 @@ func TestSweepError(t *testing.T) {
 	}
 }
 
-// A result the DB rejects must not leave the run 'running' until the next sweep.
+// A result the DB permanently rejects must not leave the run 'running' until the next sweep.
 func TestUnwrittenResultInterruptsRun(t *testing.T) {
-	e := newEnv(t)
+	e := newEnv(t, 2, true)
 	e.store.mu.Lock()
 	e.store.finErr = &pgconn.PgError{Code: "23514", Message: "check violation"}
 	e.store.mu.Unlock()
 	status, out := e.post(t, `{"target":"target","tests":["latency"],"pings":2}`)
-	if status != http.StatusServiceUnavailable {
-		t.Fatalf("status %d %v, want 503", status, out)
+	if status != http.StatusAccepted {
+		t.Fatalf("status %d %v", status, out)
 	}
-	if r := e.store.run(1); r.status != "interrupted" {
-		t.Fatalf("status %q, want interrupted", r.status)
+	id := int64(out["id"].(float64))
+	deadline := time.Now().Add(10 * time.Second)
+	for e.store.run(id).status == jobQueued || e.store.run(id).status == jobRunning {
+		if time.Now().After(deadline) {
+			t.Fatal("run stayed unfinished")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-// StartRun fails after CreateRun: 503, and the run does not stay queued.
-func TestStartFailureInterruptsRun(t *testing.T) {
-	e := newEnv(t)
-	e.store.mu.Lock()
-	e.store.startErr = errors.New("connection refused")
-	e.store.mu.Unlock()
-	status, out := e.post(t, `{"target":"target","tests":["latency"],"pings":2}`)
-	if status != http.StatusServiceUnavailable {
-		t.Fatalf("status %d %v, want 503", status, out)
-	}
-	if r := e.store.run(1); r.status == jobQueued || r.status == jobRunning {
+	if r := e.store.run(id); r.status != "interrupted" {
 		t.Fatalf("status %q, want interrupted", r.status)
 	}
 }

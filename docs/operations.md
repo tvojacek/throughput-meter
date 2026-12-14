@@ -38,7 +38,7 @@ NET_DELAY=20ms NET_JITTER=2ms NET_DOWN_RATE=100mbit NET_UP_RATE=20mbit \
 docker compose logs netem-target netem-client     # shows the qdiscs that were set
 
 # measure (3 s after 1 s warm-up, 10 pings)
-docker compose run --rm cli run -target target-1 -duration 3s -warmup 1s -pings 10
+docker compose run --rm cli run -target target-1 -duration 3s -warmup 1s -pings 10 -wait
 #   latency  median_ms      ~ 20      (min..max within 20 +- 2 ms)
 #   download sustained_mbps ~ 95
 #   upload   sustained_mbps ~ 19
@@ -70,7 +70,7 @@ Calibration, one step at a time (always pass every value):
 
 ```sh
 S="docker compose --profile shaped up -d --build netem-target netem-client"
-R="docker compose run --rm cli run -target target-1 -duration 5s -warmup 2s -pings 20"
+R="docker compose run --rm cli run -target target-1 -duration 5s -warmup 2s -pings 20 -wait"
 docker compose --profile shaped stop netem-target netem-client && $R          # 1) baseline: ~0.15 ms, Gbit/s
 NET_DELAY=50ms NET_DOWN_RATE=0 NET_UP_RATE=0 sh -c "$S" && $R                  # 2) delay only: median 50-55 ms
 NET_DELAY=0 NET_DOWN_RATE=100mbit NET_UP_RATE=20mbit sh -c "$S" && $R         # 3) rate only: ~95 / ~19 Mbit/s

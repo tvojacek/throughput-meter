@@ -135,7 +135,7 @@ $P up --build -d --wait db migrate target-1 client-1
 
 # shaped link (any values from the tables above)
 NET_DOWN_RATE=50mbit NET_UP_RATE=20mbit $P --profile shaped up -d --build netem-target netem-client
-$P run --rm cli run -target target-1 -duration 5s -warmup 1s -pings 10
+$P run --rm cli run -target target-1 -duration 5s -warmup 1s -pings 10 -wait
 
 # resources in another terminal, while a run is going
 docker stats tm-eval-target-1-1 tm-eval-client-1-1 tm-eval-db-1

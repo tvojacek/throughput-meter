@@ -1,5 +1,6 @@
-// Package clientsvc is the Client service: HTTP API for an API user (CLI) that runs one
-// measurement at a time against allowlisted targets, synchronously, and stores it.
+// Package clientsvc is the Client service: HTTP API for an API user (CLI), an in-memory
+// queue with a single worker that runs measurements against allowlisted targets, and the
+// hand-over of results to the database writer.
 package clientsvc
 
 import (
@@ -17,14 +18,14 @@ import (
 
 // Store is the database API the service needs (*store.Store, or a fake in tests).
 type Store interface {
+	store.EventStore
 	CreateRun(ctx context.Context, r store.NewRun) (int64, error)
 	StartRun(ctx context.Context, id int64) (bool, error)
-	WriteEvent(ctx context.Context, runID int64, ev measurement.Event) error
-	InterruptRun(ctx context.Context, id int64, reason string) (bool, error)
 	GetRun(ctx context.Context, id int64) (store.Run, error)
 	ListRuns(ctx context.Context, limit int) ([]store.Run, error)
 	Analytics(ctx context.Context, q store.AnalyticsQuery) (store.Analytics, error)
 	Sweep(ctx context.Context, clientName, reason string) (int64, error)
+	InterruptRun(ctx context.Context, id int64, reason string) (bool, error)
 }
 
 // Target is one allowlisted target with its own mTLS HTTP client
@@ -38,13 +39,16 @@ type Target struct {
 
 // Options of the service.
 type Options struct {
-	Name    string // own mTLS identity, stored as client_name
-	Store   Store
-	Targets []Target
-	Payload []byte // upload data
-	Log     *slog.Logger
+	Name       string // own mTLS identity, stored as client_name
+	Store      Store
+	Targets    []Target
+	Payload    []byte // upload data
+	QueueSize  int    // waiting runs; a full queue answers 409
+	Log        *slog.Logger
+	MinBackoff time.Duration // DB retry, defaults in store.Retry
+	MaxBackoff time.Duration
 
-	// Into every run (measurement.RunConfig): 0 = DefaultGrace, 0 = DefaultDataTimeout.
+	// Into every run (measurement.RunConfig): 0 = the Target's grace, 0 = DefaultDataTimeout.
 	Grace       time.Duration
 	DataTimeout time.Duration
 }
@@ -56,104 +60,128 @@ type job struct {
 	tests  []measurement.Kind
 }
 
-// Service runs one measurement at a time inside POST /runs. Create with New, serve Handler.
+// Service holds the queue. Create with New, run Worker in one goroutine, serve Handler.
 type Service struct {
 	opt     Options
 	targets map[string]Target
 	log     *slog.Logger
-	running sync.Mutex // held for a whole run: a second POST /runs gets 409
+	// slots limits accepted runs (queued + being inserted). A slot is taken before the DB
+	// insert, so a run that got an id always fits into queue.
+	slots  chan struct{}
+	queue  chan job
+	writer *store.Writer
+	// creating is read-held by every POST /runs insert: they are detached from the request
+	// and may outlive the API shutdown; the shutdown sweep waits for them (WaitCreates).
+	creating       sync.RWMutex
+	createsStopped bool // set by WaitCreates: later inserts are refused
+}
+
+// WaitCreates waits until no run insert is in progress and refuses later ones, so a sweep
+// after it sees every row. Each insert is bounded (createRunTimeout, plus the same for its
+// commit check).
+func (s *Service) WaitCreates() {
+	s.creating.Lock()
+	s.createsStopped = true
+	s.creating.Unlock()
 }
 
 func New(opt Options) (*Service, error) {
 	if opt.Name == "" || opt.Store == nil || len(opt.Targets) == 0 || len(opt.Payload) == 0 {
 		return nil, errors.New("clientsvc: name, store, targets and payload are required")
 	}
+	if opt.QueueSize < 1 {
+		return nil, errors.New("clientsvc: queue size must be >= 1")
+	}
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
-	s := &Service{opt: opt, targets: map[string]Target{}, log: opt.Log}
+	s := &Service{
+		opt:     opt,
+		targets: map[string]Target{},
+		log:     opt.Log,
+		slots:   make(chan struct{}, opt.QueueSize),
+		queue:   make(chan job, opt.QueueSize),
+		writer:  &store.Writer{Store: opt.Store, Log: opt.Log, MinBackoff: opt.MinBackoff, MaxBackoff: opt.MaxBackoff},
+	}
 	for _, t := range opt.Targets {
 		s.targets[t.Name] = t
 	}
 	return s, nil
 }
 
-// dbTimeout bounds one database call of a run. The calls do not follow the request context:
-// a caller that disconnects must not leave the run half written.
-const dbTimeout = 10 * time.Second
-
-// db is a context for one database call: not canceled with ctx, bounded by dbTimeout.
-func db(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), dbTimeout)
+// Worker runs queued jobs one at a time until ctx is done.
+//
+// ctx cancels the running measurement (no new subtest starts). drainCtx bounds how long
+// the writer may still retry the events of that run; after it, they are logged.
+// Runs left queued or running are marked interrupted by the sweep (startup / shutdown).
+func (s *Service) Worker(ctx, drainCtx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case j := <-s.queue:
+			<-s.slots
+			if ctx.Err() != nil {
+				// select picks at random when both are ready: a job dequeued during shutdown
+				// stays 'queued' in the DB and the sweep marks it interrupted
+				return
+			}
+			s.runJob(ctx, drainCtx, j)
+		}
+	}
 }
 
-// measure runs j and stores it. The run is 'running' in the DB before any traffic; the
-// results are written after the measurement. ctx cancels the measurement (no new subtest).
-func (s *Service) measure(ctx context.Context, j job) error {
+func (s *Service) runJob(ctx, drainCtx context.Context, j job) {
 	log := s.log.With("run_id", j.id, "target", j.target.Name)
-	dctx, cancel := db(ctx)
-	started, err := s.opt.Store.StartRun(dctx, j.id)
-	cancel()
-	if err != nil {
-		// nothing else returns to this run: mark it now, the startup sweep only after a restart
-		s.interrupt(ctx, j.id, "not started: "+err.Error())
-		return fmt.Errorf("start run: %w", err)
+	if !s.startRun(ctx, j, log) {
+		return
 	}
-	if !started {
-		return errors.New("start run: the run is not queued")
-	}
+
 	log.Info("run started", "tests", j.tests)
-	res, runErr := measurement.Run(ctx, j.target.HTTP, j.cfg, s.opt.Payload, j.tests)
-	attrs := resultAttrs(res)
-	if err := s.store(ctx, j.id, res); err != nil {
-		log.Error("results not stored", append(attrs, "err", err)...)
-		s.interrupt(ctx, j.id, "results not written to the database")
-		return err
+	events := make(chan measurement.Event)
+	done := make(chan int)
+	go func() { done <- s.writer.Consume(drainCtx, j.id, events) }()
+	res, err := measurement.Run(ctx, j.target.HTTP, j.cfg, s.opt.Payload, j.tests, events)
+	close(events)
+	unwritten := <-done
+
+	attrs := resultAttrs(res, unwritten)
+	if unwritten > 0 {
+		s.closeUnwritten(drainCtx, j, log, attrs, unwritten)
+		return
 	}
-	if runErr != nil {
-		log.Warn("run canceled", append(attrs, "err", runErr)...)
-		s.interrupt(ctx, j.id, "canceled: "+runErr.Error())
-		return nil
+	if err != nil {
+		log.Warn("run canceled", append(attrs, "err", err)...)
+		return
 	}
 	log.Info("run finished", attrs...)
-	return nil
 }
 
-// store writes every subtest of res: its start, then its result (the last one finishes the run).
-func (s *Service) store(ctx context.Context, id int64, res measurement.Result) error {
-	for i := range res.Tests {
-		sub := &res.Tests[i]
-		at := sub.Meta.StartedAt
-		if at.IsZero() { // failed before its first request
-			at = sub.Meta.FinishedAt
+// startRun marks the run 'running', waiting for the DB as long as it takes: no traffic
+// without a committed 'running' row. false = do not measure (DB error or run no longer queued).
+func (s *Service) startRun(ctx context.Context, j job, log *slog.Logger) bool {
+	var started bool
+	err := store.Retry(ctx, s.opt.MinBackoff, s.opt.MaxBackoff, func(ctx context.Context) error {
+		var err error
+		started, err = s.opt.Store.StartRun(ctx, j.id)
+		if err != nil && !store.Permanent(err) {
+			log.Warn("start run failed, retrying", "err", err)
 		}
-		for _, ev := range []measurement.Event{
-			{Kind: sub.Kind, Phase: measurement.Started, At: at},
-			{Kind: sub.Kind, Phase: measurement.Finished, At: time.Now(), Result: sub},
-		} {
-			dctx, cancel := db(ctx)
-			err := s.opt.Store.WriteEvent(dctx, id, ev)
-			cancel()
-			if err != nil {
-				return fmt.Errorf("%s: %w", sub.Kind, err)
-			}
-		}
+		return err
+	})
+	if err != nil {
+		log.Error("run not started", "err", err)
+		return false
 	}
-	return nil
-}
-
-// interrupt marks the run interrupted (subtests that did not run); on error the next sweep does.
-func (s *Service) interrupt(ctx context.Context, id int64, reason string) {
-	dctx, cancel := db(ctx)
-	defer cancel()
-	if _, err := s.opt.Store.InterruptRun(dctx, id, reason); err != nil {
-		s.log.Error("run not closed, the next sweep interrupts it", "run_id", id, "err", err)
+	if !started {
+		log.Warn("run is no longer queued, skipped")
 	}
+	return started
 }
 
 // resultAttrs are the log attributes of a finished run: each subtest's error or main value.
-func resultAttrs(res measurement.Result) []any {
-	var attrs []any
+func resultAttrs(res measurement.Result, unwritten int) []any {
+	attrs := []any{"unwritten_events", unwritten}
 	for _, t := range res.Tests {
 		switch {
 		case t.Err != nil:
@@ -165,6 +193,28 @@ func resultAttrs(res measurement.Result) []any {
 		}
 	}
 	return attrs
+}
+
+// closeUnwritten handles a run with events the DB did not take (rejected, or the drain deadline
+// passed): the run would stay 'running' until the next sweep, so it is closed now; the events
+// are in the log.
+func (s *Service) closeUnwritten(drainCtx context.Context, j job, log *slog.Logger, attrs []any, unwritten int) {
+	reason := fmt.Sprintf("%d result events not written to the database", unwritten)
+	var interrupted bool
+	err := store.Retry(drainCtx, s.opt.MinBackoff, s.opt.MaxBackoff, func(ctx context.Context) error {
+		var err error
+		interrupted, err = s.opt.Store.InterruptRun(ctx, j.id, reason)
+		return err
+	})
+	switch {
+	case err != nil:
+		log.Error("run not closed: results not stored, the next sweep interrupts it", append(attrs, "interrupt_err", err)...)
+	case interrupted:
+		log.Error("run interrupted: results not stored", attrs...)
+	default:
+		// only Started events were lost: every result was written and the run is finished
+		log.Warn("run finished, some start events not written", attrs...)
+	}
 }
 
 // Sweep marks own unfinished runs interrupted.

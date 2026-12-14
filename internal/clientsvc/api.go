@@ -1,6 +1,7 @@
 package clientsvc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,16 +21,13 @@ import (
 const (
 	DefaultDuration = 5 * time.Second
 	maxRequestBody  = 4 << 10
+	// createRunTimeout bounds the run insert, which does not follow the request context.
+	createRunTimeout = 10 * time.Second
 	// maxSince bounds the /analytics window: a report over the whole history is Grafana's job.
 	maxSince = 90 * 24 * time.Hour
 	// Sanity bounds only: the Target checks its own limits when the run opens its session.
 	maxPings     = 100_000
 	maxLeaseWait = time.Hour
-	// maxRunTime bounds the planned time of one run: POST /runs waits for the whole run.
-	maxRunTime = 10 * time.Minute
-	// planGrace is the grace per subtest assumed when planning the run time (the Target
-	// grants its own, up to its max grace).
-	planGrace = 10 * time.Second
 )
 
 // RunRequest is the body of POST /runs. Durations use Go syntax ("5s", "500ms").
@@ -46,6 +44,12 @@ type RunRequest struct {
 	LeaseWait string `json:"lease_wait,omitempty"`
 }
 
+// RunAccepted is the 202 response of POST /runs.
+type RunAccepted struct {
+	ID     int64  `json:"id"`
+	Status string `json:"status"`
+}
+
 // TargetInfo is one entry of GET /targets.
 type TargetInfo struct {
 	Name        string `json:"name"`
@@ -56,8 +60,8 @@ type TargetInfo struct {
 // Handler returns the API mux. Authentication is mTLS on the listener (any client
 // certificate of our CA with EKU ClientAuth); this layer only validates requests.
 //
-//	POST /runs          run it and wait -> 201 run with subtests; 400 invalid,
-//	                    409 another run in progress, 503 DB down
+//	POST /runs          queue a run -> 202 {id}; 400 invalid, 409 queue full, 503 DB down
+//	                    (the Target's own limits are checked when the run opens its session)
 //	GET  /runs/{id}     run with subtests
 //	GET  /runs?limit=N  latest runs
 //	GET  /targets       allowlist
@@ -89,60 +93,55 @@ func (s *Service) postRun(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !s.running.TryLock() {
-		httpError(w, http.StatusConflict, "another run is in progress, try later")
+
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		httpError(w, http.StatusConflict, "queue full, try later")
 		return
 	}
-	defer s.running.Unlock()
-	// the response comes after the whole run: extend the server's write timeout for it
-	wait := j.cfg.LeaseWait
-	if wait == 0 {
-		wait = measurement.DefaultLeaseWait
+	// Stored before it is queued: every accepted run is in the DB, none is measured unrecorded.
+	// Not bound to the request: a caller that disconnects after the insert committed must not
+	// leave a 'queued' row that is never queued.
+	s.creating.RLock()
+	defer s.creating.RUnlock()
+	if s.createsStopped {
+		<-s.slots
+		httpError(w, http.StatusServiceUnavailable, "shutting down")
+		return
 	}
-	if derr := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait + plannedTime(j) + time.Minute)); derr != nil {
-		s.log.Warn("write deadline", "err", derr)
-	}
-
-	dctx, cancel := db(r.Context())
-	j.id, err = s.opt.Store.CreateRun(dctx, store.NewRun{
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), createRunTimeout)
+	defer cancel()
+	id, err := s.opt.Store.CreateRun(ctx, store.NewRun{
 		ClientName: s.opt.Name, TargetName: j.target.Name, TargetURI: j.target.URI, Tests: j.tests,
 		Duration: j.cfg.Duration, Warmup: j.cfg.Warmup, Streams: 1, Pings: j.cfg.Pings,
 		PingInterval: j.cfg.PingInterval,
 	})
-	cancel()
+	if err != nil && id != 0 && s.committedAnyway(id) {
+		s.log.Warn("create run reported an error but committed", "run_id", id, "err", err)
+		err = nil
+	}
 	if err != nil {
-		s.dbError(w, "create run", err)
+		<-s.slots
+		s.log.Error("create run", "run_id", id, "err", err)
+		httpError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
-	s.log.Info("run created", "run_id", j.id, "target", j.target.Name, "caller", callerName(r))
-	if err = s.measure(r.Context(), j); err != nil {
-		s.dbError(w, "run", err)
-		return
-	}
-	dctx, cancel = db(r.Context())
-	defer cancel()
-	run, err := s.opt.Store.GetRun(dctx, j.id)
-	if err != nil {
-		s.dbError(w, "get run", err)
-		return
-	}
-	w.Header().Set("Location", "/runs/"+strconv.FormatInt(j.id, 10))
-	writeJSON(w, http.StatusCreated, run)
+	j.id = id
+	s.queue <- j // never blocks: a slot is held
+	s.log.Info("run queued", "run_id", id, "target", j.target.Name, "caller", callerName(r))
+	w.Header().Set("Location", "/runs/"+strconv.FormatInt(id, 10))
+	writeJSON(w, http.StatusAccepted, RunAccepted{ID: id, Status: "queued"})
 }
 
-// plannedTime is how long run j should take once it holds the Target: its latency phase and
-// transfers, each plus grace. The wait for a busy Target (lease_wait) comes on top.
-func plannedTime(j job) time.Duration {
-	grace := max(j.cfg.Grace, planGrace)
-	var d time.Duration
-	for _, k := range j.tests {
-		if k == measurement.KindLatency {
-			d += time.Duration(j.cfg.Pings)*j.cfg.PingInterval + grace
-		} else {
-			d += j.cfg.Warmup + j.cfg.Duration + grace
-		}
-	}
-	return d
+// committedAnyway checks whether run id exists after CreateRun failed: the error may have come
+// after the COMMIT (timeout, dropped connection). Then the run must be queued, not left
+// 'queued' forever. A failed check counts as not committed; such a row is swept on restart.
+func (s *Service) committedAnyway(id int64) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), createRunTimeout)
+	defer cancel()
+	_, err := s.opt.Store.GetRun(ctx, id)
+	return err == nil
 }
 
 // newJob validates the request against the allowlist and measurement limits.
@@ -158,11 +157,7 @@ func (s *Service) newJob(req RunRequest) (job, error) {
 	if err := measurement.ValidateKinds(req.Tests); err != nil {
 		return job{}, err
 	}
-	j := job{target: t, cfg: cfg, tests: resolveTests(req.Tests)}
-	if d := plannedTime(j); d > maxRunTime {
-		return job{}, fmt.Errorf("the run would take %v, more than %v", d, maxRunTime)
-	}
-	return j, nil
+	return job{target: t, cfg: cfg, tests: resolveTests(req.Tests)}, nil
 }
 
 // runConfig builds the measurement config of a request; unset fields take the defaults.

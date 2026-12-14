@@ -69,13 +69,14 @@ the previous answer when the round trip took longer; there is never more than on
 stored with the run (`ping_interval_ns`), because samples are comparable only with the same interval. A timed ping
 that had to open a new connection (the keep-alive one was closed by the Target or dropped by a NAT on the path) includes
 the TCP and TLS handshakes: it is kept in the samples and flagged (`new_conn_samples`), and min/avg/median/max/jitter
-leave it out (unless every ping is one). It is not a failure.
+leave it out (unless every ping is one). It is not a failure. A long DB outage
+between subtests still counts against the session lifetime: the remaining subtests then fail with stage `lease`.
 
 ## API user <-> Client API (mTLS, API user certificates of the API CA only)
 
 | Request | Response |
 |---|---|
-| `POST /runs` `{"target","tests","duration","warmup","pings","ping_interval","lease_wait"}` | runs the test and answers when it is done: 201 run with subtests; 400 invalid, unknown target or planned longer than 10 minutes, 409 another run in progress, 503 database down |
+| `POST /runs` `{"target","tests","duration","warmup","pings","ping_interval","lease_wait"}` | 202 `{id}`; 400 invalid or unknown target, 409 queue full, 503 database down |
 | `GET /runs/{id}`, `GET /runs?limit=` | run with subtests (speeds from the reporting views) |
 | `GET /targets` | allowlist from `config/targets.json` |
 | `GET /analytics?since=24h&target=&bucket=1h&top=3` | see Analytics; `since` at most 2160h (90 days), each API read at most 10s |
@@ -83,22 +84,16 @@ leave it out (unless every ping is one). It is not a failure.
 `ping_interval`: missing = 100ms, `"0s"` = back-to-back (accepted only by a Target started with `-min-ping-interval 0`).
 `lease_wait`: how long the run waits for a busy Target, missing = 2m (CLI `-lease-wait`); raise it when other runs on the
 Target are long.
-The API checks only sanity bounds (warm-up + duration, `ping_interval` and `lease_wait` at most 1h, at most 100000 pings,
-the whole run planned at most 10 minutes). The Target's own limits are checked when the run opens its session: a plan
-outside them fails the whole run with stage `lease` and the Target's reason (`session refused: 400 ...`).
+The API checks only sanity bounds (warm-up + duration, `ping_interval` and `lease_wait` at most 1h, at most 100000 pings).
+The Target's own limits are checked when the run opens its session: a plan outside them fails the whole run with stage
+`lease` and the Target's reason (`session refused: 400 ...`).
 
 ## Run lifecycle and failures
 
-* `POST /runs` inserts the run (`queued`) and marks it `running` before any traffic, then measures inside the request.
-  One run at a time per Client: a second `POST /runs` meanwhile gets 409.
-* The run opens a session on the Target (waits up to `lease_wait`, default 2 min, while it is busy) and closes it
-  after the last subtest.
-* After the measurement it writes each subtest (start, then result; `finish_run` derives the run status in the same
-  transaction as the last result) and answers with the stored run. The database calls do not follow the request:
-  a CLI that disconnects cancels the measurement, but what was measured is still written.
-* A database error after the measurement answers 503 and marks the run `interrupted` (the measured values are in the log).
-* Shutdown: the running measurement is cancelled (no new subtest), its results are written, and unfinished runs are
-  marked `interrupted`. The same sweep runs at startup after a crash. Interrupted runs are never re-run.
+* `POST /runs` inserts the run (`queued`) before it is queued: an accepted run is always in the DB. Queue is in memory only.
+* The worker marks it `running` and opens a session on the Target (waits up to `lease_wait`, default 2 min, while it is busy). Each subtest writes a `running` row before traffic and its result after (`finish_run` derives the run status in the same transaction). The session is closed after the last subtest.
+* Results go through one writer goroutine. If the database is down it retries forever (100 ms .. 5 s); the next subtest waits, so no traffic is generated that cannot be recorded. A permanent write error of a subtest's start ends the run before its traffic (`interrupted`, events in the log).
+* Shutdown: the API stops, the running subtest is cancelled, the writer gets `DRAIN_TIMEOUT` (10 s) and logs events it could not write, unfinished runs are marked `interrupted`. The same sweep runs at startup after a crash. Interrupted runs are never re-run.
 
 ## Configuration
 
@@ -107,8 +102,8 @@ Compose sets only `CLIENT_API` for the cli; the other defaults match the compose
 
 | Binary | Env (flag) |
 |---|---|
-| client | `LISTEN_ADDR`, `TLS_CA/CERT/KEY` (measurement), `API_TLS_CA/CERT/KEY` (API), `TARGETS_FILE`, `DB_HOST/PORT/NAME/USER`, `DB_PASSWORD_FILE`, `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `START_TIMEOUT` (30s), `GRACE` (10s asked from the Target, 0 = the Target's default; enough down to ~3 Mbit/s, see [evaluation.md](evaluation.md#findings)), `DATA_TIMEOUT` (3s, a transfer that moves no data this long fails) |
+| client | `LISTEN_ADDR`, `TLS_CA/CERT/KEY` (measurement), `API_TLS_CA/CERT/KEY` (API), `TARGETS_FILE`, `DB_HOST/PORT/NAME/USER`, `DB_PASSWORD_FILE`, `QUEUE_SIZE` (10), `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `DRAIN_TIMEOUT` (10s), `START_TIMEOUT` (30s), `GRACE` (10s asked from the Target, 0 = the Target's default; enough down to ~3 Mbit/s, see [evaluation.md](evaluation.md#findings)), `DATA_TIMEOUT` (3s, a transfer that moves no data this long fails) |
 | target | `LISTEN_ADDR`, `TLS_CA/CERT/KEY`, `RANDOM_BUFFER_SIZE` (1 MiB, random data repeated during transfers), `SHUTDOWN_TIMEOUT` (5s); session limits: `MIN_PING_INTERVAL` (10ms), `MAX_PINGS` (1000), `MAX_LATENCY` (20s), `MAX_DURATION` (30s), `GRACE` (3s), `MAX_GRACE` (30s), `SESSION_IDLE_TIMEOUT` (10s), `SESSION_DRAIN` (2s) |
-| cli | `CLIENT_API` (required, no default; compose sets `https://client-1:8443`), `TLS_CA/CERT/KEY` (API CA, API user cert), `TIMEOUT` (10s per request; `run` waits up to 12 minutes plus the lease wait) |
+| cli | `CLIENT_API` (required, no default; compose sets `https://client-1:8443`), `TLS_CA/CERT/KEY` (API CA, API user cert), `TIMEOUT` (10s) |
 
 The client name stored in the DB is the CN of its measurement certificate.

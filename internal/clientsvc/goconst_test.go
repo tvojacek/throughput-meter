@@ -4,7 +4,6 @@ package clientsvc
 const (
 	jobQueued  = "queued"
 	jobRunning = "running"
-	statusOK   = "succeeded"
 	nameTarget = "target"
 	nameClient = "client"
 )

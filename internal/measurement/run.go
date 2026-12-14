@@ -74,12 +74,30 @@ func (p Phase) String() string {
 	return "finished"
 }
 
-// Event is one step of a subtest as the Store writes it: Started, then Finished with the result.
+// Event reports subtest progress to the caller (e.g. the DB writer).
 type Event struct {
 	Kind   Kind
 	Phase  Phase
 	At     time.Time  // wall clock when the event was created
 	Result *SubResult // only for Finished
+
+	ack chan error // Started before traffic: Run waits until the consumer calls Ack or Reject
+}
+
+// ErrNotRecorded ends Run when the consumer rejected a Started event: traffic that cannot
+// be recorded is not generated.
+var ErrNotRecorded = errors.New("subtest start not recorded")
+
+// Ack tells Run that the consumer stored the event. The consumer must call Ack or Reject
+// exactly once for every event; both are no-ops for events Run does not wait on.
+func (e Event) Ack() { e.Reject(nil) }
+
+// Reject tells Run that the event could not be stored (err != nil): Run then starts no more
+// subtests and returns ErrNotRecorded. Reject(nil) is Ack.
+func (e Event) Reject(err error) {
+	if e.ack != nil {
+		e.ack <- err
+	}
 }
 
 // Run executes requested tests (empty = all) in fixed order latency, download, upload.
@@ -92,9 +110,18 @@ type Event struct {
 // Each subtest has its own deadline (latency: the Target's max latency, transfers: warmup +
 // duration; both plus grace minus a margin), so the client gives up before the Target revokes.
 //
+// events (may be nil) receives Started right before a subtest's first request and Finished
+// with its result after it. The send blocks, and before the first request of a subtest Run
+// also waits until the consumer has acknowledged Started (Event.Ack, i.e. it is stored), or
+// ctx is done: no traffic runs ahead of what is recorded (DB down = no next subtest). The
+// consumer must keep reading and acknowledging until Run returns. Sends happen outside the measured interval. A long stall still
+// counts against the session's max lifetime: the Target may then end the session and the
+// remaining subtests fail with stage lease.
+//
 // When ctx is canceled no further subtest is started and ctx.Err() is returned with the
-// results so far. Other errors are only for an invalid request (nothing was run).
-func Run(ctx context.Context, client *http.Client, cfg RunConfig, payload []byte, tests []Kind) (Result, error) {
+// results so far; likewise ErrNotRecorded when the consumer rejected a Started event.
+// Other errors are only for an invalid request (nothing was run).
+func Run(ctx context.Context, client *http.Client, cfg RunConfig, payload []byte, tests []Kind, events chan<- Event) (Result, error) {
 	if err := cfg.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -109,7 +136,7 @@ func Run(ctx context.Context, client *http.Client, cfg RunConfig, payload []byte
 			return res, ctx.Err()
 		}
 		// recorded like any failed subtest, so the run ends 'failed' with the reason
-		return failAll(plan, err), nil
+		return failAll(events, plan, err), nil
 	}
 	aborted := false // a failed subtest may leave data in flight: the Target then drains
 	defer func() { closeSession(client, cfg.BaseURL, g.token, aborted) }()
@@ -119,9 +146,13 @@ func Run(ctx context.Context, client *http.Client, cfg RunConfig, payload []byte
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
+		if err := startSubtest(ctx, events, k); err != nil {
+			return res, err
+		}
 		sub := runSubtest(sctx, client, cfg, g, payload, k)
 		aborted = aborted || sub.Err != nil
 		res.Tests = append(res.Tests, sub)
+		emit(events, Event{Kind: k, Phase: Finished, At: time.Now(), Result: &sub})
 	}
 	// canceled during the last subtest: report it like a cancel before the next one
 	return res, ctx.Err()
@@ -139,12 +170,39 @@ func planOf(tests []Kind) []Kind {
 	return plan
 }
 
+// emit sends e to events; with nil events nothing is recorded.
+func emit(events chan<- Event, e Event) {
+	if events != nil {
+		events <- e
+	}
+}
+
+// startSubtest sends Started for k and waits until the consumer has acknowledged it (stored).
+// Without events (nil) nothing is recorded and nothing is waited for.
+func startSubtest(ctx context.Context, events chan<- Event, k Kind) error {
+	if events == nil {
+		return nil
+	}
+	ack := make(chan error, 1)
+	events <- Event{Kind: k, Phase: Started, At: time.Now(), ack: ack}
+	select {
+	case err := <-ack:
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrNotRecorded, k, err)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // failAll records every subtest of plan as failed: no session could be opened. The stage is
 // lease, or the connection stage when the Target did not answer.
-func failAll(plan []Kind, cause error) Result {
+func failAll(events chan<- Event, plan []Kind, cause error) Result {
 	var res Result
 	for _, k := range plan {
 		now := time.Now()
+		emit(events, Event{Kind: k, Phase: Started, At: now})
 		var err error = &StageError{Kind: k, Stage: StageLease, Err: cause}
 		if oe, ok := errors.AsType[*openNetError](cause); ok {
 			// no response: the Target is unreachable or the handshake failed, not busy
@@ -152,6 +210,7 @@ func failAll(plan []Kind, cause error) Result {
 		}
 		sub := SubResult{Kind: k, Meta: Meta{StartedAt: now, FinishedAt: now}, Err: err}
 		res.Tests = append(res.Tests, sub)
+		emit(events, Event{Kind: k, Phase: Finished, At: time.Now(), Result: &sub})
 	}
 	return res
 }

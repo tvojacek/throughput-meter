@@ -15,4 +15,4 @@ docker compose up --build -d --wait
 NET_DELAY=40ms NET_JITTER=5ms NET_LOSS=0 NET_DOWN_RATE=0 NET_UP_RATE=0 \
     docker compose --profile shaped up -d --build --force-recreate netem-target netem-client
 
-docker compose run --rm --build cli run -target target-1 -tests latency -pings 20 -ping-interval 100ms
+docker compose run --rm --build cli run -target target-1 -tests latency -pings 20 -ping-interval 100ms -wait
