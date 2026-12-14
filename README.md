@@ -129,6 +129,9 @@ make test-db           # store, sweep, finish_run, analytics on a throwaway Post
 make test-e2e          # compose stack + one run through the CLI
 ```
 
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `make check`, `make test-db` and
+`make test-e2e` on every push to `main` and on every pull request.
+
 ## Assumptions
 
 * Expected use is a local review: on localhost or docker the numbers measure CPU, kernel and TLS, not a physical network.
