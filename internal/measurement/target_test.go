@@ -206,22 +206,3 @@ func (r *slowReader) Read(p []byte) (int, error) {
 	}
 	return n, nil
 }
-
-// A transfer that arrives while another one runs is refused with 429, and Run reports it as lease.
-func TestTargetBusy(t *testing.T) {
-	srv, tg := startTarget(t, testPayload(t), testLimits())
-	tg.busy.Lock()
-	cfg := RunConfig{BaseURL: srv.URL, Duration: 100 * time.Millisecond}
-	res, err := Run(t.Context(), NewClient(nil), cfg, testPayload(t), []Kind{KindDownload, KindUpload})
-	tg.busy.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, sub := range res.Tests {
-		wantStage(t, sub.Err, sub.Kind, StageLease)
-	}
-	_, _, err = Download(t.Context(), NewClient(nil), cfg)
-	if err != nil {
-		t.Fatalf("after the other transfer ended: %v", err)
-	}
-}

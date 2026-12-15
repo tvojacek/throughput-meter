@@ -159,10 +159,10 @@ services:
     depends_on:
       migrate: {condition: service_completed_successfully}
       target-1: {condition: service_started}
-    stop_grace_period: 20s  # a cancelled run still writes its results (API shutdown waits up to 15s)
+    stop_grace_period: 20s  # > DRAIN_TIMEOUT: results of a cancelled run are still written
     restart: unless-stopped
 
-  # CLI (an API user), run on demand after `up`: docker compose run --rm cli run -target target-1
+  # CLI (an API user), run on demand after `up`: docker compose run --rm cli run -target target-1 -wait
   # No depends_on: start the stack first, `run` should not start or restart other services.
   cli:
     build: {context: ., args: {CMD: cli}}

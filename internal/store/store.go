@@ -19,7 +19,7 @@ import (
 // ErrNotFound is returned for an unknown run id.
 var ErrNotFound = errors.New("not found")
 
-// Pool sizing: writing the running measurement must never wait behind API reports, so reads (GetRun,
+// Pool sizing: the run writer must never wait behind API reports, so reads (GetRun,
 // ListRuns, Analytics) hold at most maxReads of the maxConns connections, each for at most
 // ReadTimeout.
 const (
@@ -53,7 +53,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// one run at a time + API requests; small pool is enough
+	// one worker + API requests; small pool is enough
 	db.SetMaxOpenConns(maxConns)
 	db.SetConnMaxIdleTime(time.Minute)
 	if err := db.PingContext(ctx); err != nil {
@@ -108,7 +108,7 @@ func (s *Store) CreateRun(ctx context.Context, r NewRun) (int64, error) {
 // StartRun moves a run from 'queued' to 'running'. ok=false when the run is neither queued
 // nor running (e.g. swept), then it must not be measured.
 // Idempotent: a retry after a commit whose acknowledgment was lost finds the run already
-// 'running' and succeeds with the original started_at. Safe because one run at a time per Client
+// 'running' and succeeds with the original started_at. Safe because one worker per Client
 // starts runs and the startup sweep has already interrupted runs of a previous process.
 func (s *Store) StartRun(ctx context.Context, id int64) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
@@ -231,7 +231,7 @@ func upsertLatency(ctx context.Context, tx *sql.Tx, runID int64, r *measurement.
 		}
 		nc := make([]int32, len(l.NewConn)) // '{}' = none flagged (NULL only without samples)
 		for i, v := range l.NewConn {
-			nc[i] = int32(v) //nolint:gosec // G115: an index into at most the API.s 100000 pings
+			nc[i] = int32(v) //nolint:gosec // G115: an index into at most MaxPings samples
 		}
 		samples, minNs, avgNs, medianNs, maxNs, jitterNs = s, int64(l.Min), int64(l.Avg), int64(l.Median), int64(l.Max), int64(l.Jitter)
 		newConn = nc

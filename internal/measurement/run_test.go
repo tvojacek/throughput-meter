@@ -3,11 +3,14 @@ package measurement
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -72,43 +75,117 @@ func TestLatencyStatsNewConn(t *testing.T) {
 	}
 }
 
-// Run executes the requested subtests in the fixed order, whatever the request order.
-func TestRunOrder(t *testing.T) {
+// Run sends Started/Finished per subtest in execution order; Finished carries the result.
+func TestRunEvents(t *testing.T) {
 	payload := testPayload(t)
 	srv, _ := startTarget(t, payload, testLimits())
 	cfg := RunConfig{BaseURL: srv.URL, Duration: 100 * time.Millisecond, Pings: 2}
-	res, err := Run(context.Background(), NewClient(nil), cfg, payload, []Kind{KindUpload, KindLatency})
+
+	events := make(chan Event)
+	var got []Event
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for e := range events {
+			got = append(got, e)
+			e.Ack()
+		}
+	}()
+	res, err := Run(context.Background(), NewClient(nil), cfg, payload, []Kind{KindUpload, KindLatency}, events)
+	close(events)
+	<-done
 	if err != nil {
 		t.Fatal(err)
+	}
+	want := []struct {
+		k Kind
+		p Phase
+	}{{KindLatency, Started}, {KindLatency, Finished}, {KindUpload, Started}, {KindUpload, Finished}}
+	if len(got) != len(want) {
+		t.Fatalf("got %d events, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		e := got[i]
+		if e.Kind != w.k || e.Phase != w.p || e.At.IsZero() {
+			t.Fatalf("event %d = %s %s, want %s %s", i, e.Kind, e.Phase, w.k, w.p)
+		}
+		if (e.Phase == Finished) != (e.Result != nil) {
+			t.Fatalf("event %d: result only on finished", i)
+		}
+		if e.Result != nil && e.Result.Err != nil {
+			t.Fatalf("event %d: %v", i, e.Result.Err)
+		}
 	}
 	if len(res.Tests) != 2 || res.Tests[0].Kind != KindLatency || res.Tests[1].Kind != KindUpload {
 		t.Fatalf("result order %+v", res.Tests)
 	}
-	for _, sub := range res.Tests {
-		if sub.Err != nil {
-			t.Fatalf("%s: %v", sub.Kind, sub.Err)
-		}
-	}
 }
 
-const pathDownload = "/download"
+// No traffic before Started is acknowledged (stored): an unacknowledged Started blocks the
+// subtest until ctx is done, and nothing is measured.
+func TestRunWaitsForStartedAck(t *testing.T) {
+	payload := testPayload(t)
+	var requests atomic.Int64
+	srv, _ := startTarget(t, payload, testLimits())
+	counting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/session" {
+			requests.Add(1)
+		}
+		u := *r.URL
+		u.Scheme, u.Host = "http", strings.TrimPrefix(srv.URL, "http://")
+		req, _ := http.NewRequestWithContext(r.Context(), r.Method, u.String(), r.Body)
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	}))
+	defer counting.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	events := make(chan Event)
+	go func() {
+		for range events { // never acknowledges: the DB is down
+		}
+	}()
+	res, err := Run(ctx, NewClient(nil), RunConfig{BaseURL: counting.URL, Duration: time.Second, Pings: 1}, payload, nil, events)
+	close(events)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	if len(res.Tests) != 0 || requests.Load() != 0 {
+		t.Fatalf("measured without a stored Started: %d tests, %d requests", len(res.Tests), requests.Load())
+	}
+}
 
 // A canceled context stops before the next subtest and Run reports it.
 func TestRunCancelledStopsBeforeNext(t *testing.T) {
 	payload := testPayload(t)
-	tg := NewTarget(payload, testLimits())
+	srv, _ := startTarget(t, payload, testLimits())
 	ctx, cancel := context.WithCancel(context.Background())
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == pathDownload {
-			cancel() // latency is done, download is starting
+	events := make(chan Event)
+	go func() {
+		for e := range events {
+			if e.Kind == KindLatency && e.Phase == Finished {
+				cancel()
+			}
+			e.Ack()
 		}
-		tg.Handler().ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	res, err := Run(ctx, NewClient(nil), RunConfig{BaseURL: srv.URL, Duration: time.Second, Pings: 1}, payload, nil)
+	}()
+	res, err := Run(ctx, NewClient(nil), RunConfig{BaseURL: srv.URL, Duration: time.Second, Pings: 1}, payload, nil, events)
+	close(events)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
+	// cancel races with the start of download (it then fails at once), upload never starts
 	if _, ok := res.Get(KindUpload); ok {
 		t.Fatalf("upload should not run, got %+v", res.Tests)
 	}
@@ -169,15 +246,17 @@ func TestRunCancelledInLastSubtest(t *testing.T) {
 	tg := NewTarget(payload, testLimits())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/upload" {
 			cancel() // download is done, upload is starting
 		}
 		tg.Handler().ServeHTTP(w, r)
 	}))
+	srv.Config.ConnContext = tg.ConnContext
+	srv.Start()
 	defer srv.Close()
 	cfg := RunConfig{BaseURL: srv.URL, Duration: 200 * time.Millisecond}
-	res, err := Run(ctx, NewClient(nil), cfg, payload, []Kind{KindDownload, KindUpload})
+	res, err := Run(ctx, NewClient(nil), cfg, payload, []Kind{KindDownload, KindUpload}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -186,21 +265,5 @@ func TestRunCancelledInLastSubtest(t *testing.T) {
 	}
 	if u, ok := res.Get(KindUpload); !ok || u.Err == nil {
 		t.Fatalf("upload should be canceled, got %+v", res.Tests)
-	}
-}
-
-// The latency plan gives every ping at least pingFloor: back-to-back pings still take an RTT.
-func TestLatencyPlan(t *testing.T) {
-	for _, tc := range []struct {
-		cfg  RunConfig
-		want time.Duration
-	}{
-		{RunConfig{Pings: 1000}, 1000 * pingFloor},
-		{RunConfig{Pings: 10, PingInterval: time.Second}, 10 * time.Second},
-		{RunConfig{PingInterval: 100 * time.Millisecond}, DefaultPings * 100 * time.Millisecond},
-	} {
-		if got := tc.cfg.LatencyPlan(); got != tc.want {
-			t.Errorf("%+v: %v, want %v", tc.cfg, got, tc.want)
-		}
 	}
 }

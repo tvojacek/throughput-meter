@@ -195,7 +195,7 @@ Example: a third Target `target-3` and a second Client `client-2` in the same co
        restart: unless-stopped
    ```
 
-4. `docker compose up -d --build`, then `docker compose run --rm cli -api https://client-2:8443 run -target target-3`.
+4. `docker compose up -d --build`, then `docker compose run --rm cli -api https://client-2:8443 run -target target-3 -wait`.
 
 Each one sees only its own key: `target-3` cannot read `target-1`'s key, and `client-2` cannot use `client-1`'s identity.
 Both Clients share the database login `throughput_client`; their runs differ by `client_name` (the CN).

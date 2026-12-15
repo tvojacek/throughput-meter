@@ -1,9 +1,8 @@
 # Evaluation
 
 How accurate the numbers are, how repeatable they are, and what the services cost in CPU and memory.
-Measured on 2026-12-14 at commit `8362af6`, a version that also held the Target with a session lease for the
-whole run; the transfers and their timing are the same in this version. All numbers are from real runs; the
-commands to repeat them are at the end.
+Measured on 2026-12-14 at commit `8362af6`. All numbers are from real runs; the commands to repeat them
+are at the end.
 
 **Summary**
 
@@ -15,7 +14,7 @@ commands to repeat them are at the end.
 * On loopback (no shaping) a single TLS stream reaches **~20 Gbit/s down, 11–15 Gbit/s up**, with one
   CPU core busy on each side: it measures CPU and TLS, not a network.
 * Each Go service uses **8–17 MiB of RAM** and almost no CPU when idle or on a 100 Mbit/s link.
-* One weakness found: with a 3 s grace, transfers on links slower than ~10 Mbit/s failed.
+* One weakness found: with the Target's 3 s grace, transfers on links slower than ~10 Mbit/s failed.
   The Client now asks for 10 s by default, enough down to ~3 Mbit/s ([Findings](#findings)).
 
 ## Setup
@@ -113,11 +112,12 @@ Median of `docker stats` samples during a 20 s transfer, 100 % = one CPU core.
   failed with `context deadline exceeded`. The sender keeps writing for the whole duration, and the
   data still in its socket buffers then needs seconds to drain through the slow link; the receiver
   waits only grace for it. With 10 s grace all transfers succeeded and the rate is exact.
-  **Changed after this measurement:** the grace is 10 s by default (`GRACE` on the Client). About
-  1–2 MB is left in the buffers, so 10 s is enough down to about 3 Mbit/s. For slower links, raise
-  `GRACE`. The real fix is a next step: derive grace from the rate measured during the warm-up, or
-  limit the send buffer on slow links. A dead connection still fails after `DATA_TIMEOUT` (3 s
-  without data), whatever the grace.
+  **Changed after this measurement:** the Client asks for 10 s by default (`GRACE`), and the Target
+  allows up to 30 s (`MAX_GRACE`). About 1–2 MB is left in the buffers, so 10 s is enough down to
+  about 3 Mbit/s. For slower links, raise `GRACE` on the Client. The real fix is a next step:
+  derive grace from the rate measured during the warm-up, or limit the send buffer on slow links.
+  The cost of a longer grace: a client that is alive but stuck holds the Target longer. A dead
+  connection still fails after `DATA_TIMEOUT` (3 s without data).
 * **The shaper has to be set up for high rates.** At 1 Gbit/s `tbf` needs a burst of about 1 MB
   (`NET_BURST=1mb`) on a VM. Otherwise it caps the link at ~350 Mbit/s, and the meter reports that cap correctly.
 * **Single-stream limit.** One TCP stream fills a link only up to window / RTT; long fat links
@@ -135,7 +135,7 @@ $P up --build -d --wait db migrate target-1 client-1
 
 # shaped link (any values from the tables above)
 NET_DOWN_RATE=50mbit NET_UP_RATE=20mbit $P --profile shaped up -d --build netem-target netem-client
-$P run --rm cli run -target target-1 -duration 5s -warmup 1s -pings 10
+$P run --rm cli run -target target-1 -duration 5s -warmup 1s -pings 10 -wait
 
 # resources in another terminal, while a run is going
 docker stats tm-eval-target-1-1 tm-eval-client-1-1 tm-eval-db-1

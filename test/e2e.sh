@@ -17,7 +17,7 @@ until cli targets >/dev/null 2>&1; do
     sleep 1
 done
 
-out=$(cli run -target target-1 -duration 1s -warmup 200ms -pings 3)
+out=$(cli run -target target-1 -duration 1s -warmup 200ms -pings 3 -wait)
 echo "$out"
 status=$(printf '%s\n' "$out" | sed -n 's/^  "status": "\(.*\)",$/\1/p')
 [ "$status" = succeeded ] || { echo "e2e: run status '$status', want succeeded" >&2; exit 1; }

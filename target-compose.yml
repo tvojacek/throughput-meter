@@ -1,0 +1,38 @@
+# Second Target next to the main stack (compose.yaml): only the Target with its own certificate,
+# no database, Grafana or Client, as a separate compose project.
+#
+#   docker compose up -d --wait                      # main stack first (certs volume + network)
+#   docker compose -f target-compose.yml up -d --build
+#
+# It joins the main stack's `measurement` network, so the Client reaches it as https://target-2:8443
+# (the uri in config/targets.json and the SAN of its certificate), and mounts only target/target-2/
+# of the main stack's certs volume. Which target it is comes from the certificate (CN in the log).
+# STACK is the main stack's compose project name (default: throughput-meter, pinned by `name:` in compose.yaml).
+# For a Target on another machine see docs/operations.md "Second Target".
+name: throughput-target
+
+services:
+  target-2:
+    build: {context: ., args: {CMD: target}}
+    image: throughput-meter-target:local
+    networks: [measurement]
+    volumes:
+      # only its own directory of the certs volume (docs/gencerts.md "Layout")
+      - {type: volume, source: certs, target: /certs, read_only: true, volume: {subpath: target/target-2}}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+networks:
+  measurement:
+    external: true
+    name: ${STACK:-throughput-meter}_measurement
+
+volumes:
+  certs:
+    external: true
+    name: ${STACK:-throughput-meter}_certs

@@ -39,7 +39,7 @@ func NewClient(tlsCfg *tls.Config) *http.Client {
 	// non-nil empty map disables HTTP/2 upgrade
 	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	// No redirects: the request must stay on the allowlisted host over mTLS (a redirect could
-	// send the request elsewhere or downgrade to plain HTTP) and a redirect would skew the
+	// send X-Session elsewhere or downgrade to plain HTTP) and a redirect would skew the
 	// measurement. The 3xx response is returned as is and fails the status check.
 	return &http.Client{Transport: tr, CheckRedirect: noRedirect}
 }

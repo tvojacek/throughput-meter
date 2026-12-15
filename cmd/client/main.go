@@ -41,11 +41,18 @@ type Config struct {
 	DBName           string
 	DBUser           string
 	DBPassFile       string
+	QueueSize        int
 	RandomBufferSize int
+	DrainTimeout     time.Duration
 	StartTimeout     time.Duration
-	Grace            time.Duration // extra time per subtest over its plan, 0 = measurement.DefaultGrace
+	Grace            time.Duration // requested per transfer, 0 = the Target's
 	DataTimeout      time.Duration // a transfer that moves no data this long fails
 }
+
+// defaultGrace is asked from the Target per transfer. On a slow link the data still in the
+// socket buffers after the planned duration needs seconds to drain (docs/evaluation.md):
+// the Target's own 3s default fails transfers below ~10 Mbit/s, 10s holds down to ~3 Mbit/s.
+const defaultGrace = 10 * time.Second
 
 func parseConfig(args []string, env *config.Env) (Config, error) {
 	var c Config
@@ -63,9 +70,11 @@ func parseConfig(args []string, env *config.Env) (Config, error) {
 	fs.StringVar(&c.DBName, "db-name", env.String("DB_NAME", "speedtest"), "database (env DB_NAME)")
 	fs.StringVar(&c.DBUser, "db-user", env.String("DB_USER", "throughput_client"), "database login (env DB_USER)")
 	fs.StringVar(&c.DBPassFile, "db-password-file", env.String("DB_PASSWORD_FILE", "/run/client/password"), "file with the database password (env DB_PASSWORD_FILE)")
+	fs.IntVar(&c.QueueSize, "queue-size", env.Int("QUEUE_SIZE", 10), "max waiting runs, more -> 409 (env QUEUE_SIZE)")
 	fs.IntVar(&c.RandomBufferSize, "random-buffer-size", env.Int("RANDOM_BUFFER_SIZE", measurement.DefaultRandomBufferSize), "random data repeated during transfers, in bytes; not the amount transferred (env RANDOM_BUFFER_SIZE)")
+	fs.DurationVar(&c.DrainTimeout, "drain-timeout", env.Duration("DRAIN_TIMEOUT", 10*time.Second), "on shutdown, how long to keep writing results (env DRAIN_TIMEOUT)")
 	fs.DurationVar(&c.StartTimeout, "start-timeout", env.Duration("START_TIMEOUT", 30*time.Second), "how long to wait for the database at startup (env START_TIMEOUT)")
-	fs.DurationVar(&c.Grace, "grace", env.Duration("GRACE", measurement.DefaultGrace), "extra time per subtest over its plan, e.g. to drain a slow link (env GRACE)")
+	fs.DurationVar(&c.Grace, "grace", env.Duration("GRACE", defaultGrace), "grace per transfer asked from the target, which clamps it to its range; 0 = the target's default (env GRACE)")
 	fs.DurationVar(&c.DataTimeout, "data-timeout", env.Duration("DATA_TIMEOUT", measurement.DefaultDataTimeout), "a download or upload that moves no data this long fails (env DATA_TIMEOUT)")
 	if err := env.Err(); err != nil {
 		return c, err
@@ -115,12 +124,14 @@ func (c Config) validateDB() error {
 // validateLimits checks sizes, timeouts and grace.
 func (c Config) validateLimits() error {
 	switch {
+	case c.QueueSize < 1 || c.QueueSize > 1000:
+		return fmt.Errorf("queue size %d out of range 1..1000", c.QueueSize)
 	case c.RandomBufferSize < 64*1024 || c.RandomBufferSize > 64<<20:
 		return fmt.Errorf("random buffer size %d out of range 64 KiB..64 MiB", c.RandomBufferSize)
-	case c.StartTimeout <= 0 || c.DataTimeout <= 0:
+	case c.DrainTimeout <= 0 || c.StartTimeout <= 0 || c.DataTimeout <= 0:
 		return errors.New("timeouts must be positive")
-	case c.Grace < 0 || c.Grace > clientsvc.MaxGrace:
-		return fmt.Errorf("grace must be 0..%v", clientsvc.MaxGrace)
+	case c.Grace < 0 || c.Grace > measurement.MaxDuration:
+		return fmt.Errorf("grace must be 0..%v", measurement.MaxDuration)
 	}
 	return nil
 }
@@ -263,7 +274,7 @@ func startService(ctx context.Context, c Config, in inputs) (*store.Store, *clie
 	}
 
 	svc, err := clientsvc.New(clientsvc.Options{
-		Name: in.name, Store: db, Targets: in.targets, Payload: in.payload,
+		Name: in.name, Store: db, Targets: in.targets, Payload: in.payload, QueueSize: c.QueueSize,
 		Grace: c.Grace, DataTimeout: c.DataTimeout,
 	})
 	if err != nil {
@@ -310,12 +321,16 @@ func newAPIServer(c Config, apiTLS mtls.Config, h http.Handler) (*http.Server, e
 	}, nil
 }
 
-// serve runs the API until it fails or ctx is done, then shuts it down. A run in progress
-// is canceled: it stores what it measured and ends 'interrupted'.
+// serve runs the worker and the API until the API fails or ctx is done, then shuts both down.
 func serve(ctx context.Context, c Config, apiSrv *http.Server, svc *clientsvc.Service, in inputs) error {
 	runCtx, cancelRuns := context.WithCancel(context.Background())
-	defer cancelRuns()
-	apiSrv.BaseContext = func(net.Listener) context.Context { return runCtx }
+	drainCtx, cancelDrain := context.WithCancel(context.Background())
+	defer cancelDrain()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		svc.Worker(runCtx, drainCtx)
+	}()
 
 	errc := make(chan error, 1)
 	go func() { errc <- apiSrv.ListenAndServeTLS("", "") }()
@@ -327,13 +342,21 @@ func serve(ctx context.Context, c Config, apiSrv *http.Server, svc *clientsvc.Se
 	case <-ctx.Done():
 	}
 
+	// Shutdown: stop the API, cancel the running measurement, let the writer finish
+	// within DrainTimeout (then it logs unwritten events), sweep what is left.
 	slog.Info("client shutting down")
-	cancelRuns()
-	hctx, hcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := apiSrv.Shutdown(hctx); err != nil {
 		slog.Warn("api shutdown", "err", err)
 	}
 	hcancel()
+	cancelRuns()
+	drainTimer := time.AfterFunc(c.DrainTimeout, cancelDrain)
+	<-workerDone
+	drainTimer.Stop()
+	// a POST /runs still inserting after the API shutdown timed out would commit a 'queued'
+	// row after the sweep: wait for it (bounded) so the sweep sees it
+	svc.WaitCreates()
 	swctx, swcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := svc.Sweep(swctx, "client shutdown"); err != nil {
 		slog.Error("shutdown sweep failed, the next start sweeps again", "err", err)

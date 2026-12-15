@@ -247,6 +247,26 @@ func TestCancelledSubtest(t *testing.T) {
 	}
 }
 
+// Writer against the real DB: events of a whole run are written in order.
+func TestWriterRealDB(t *testing.T) {
+	s := openTest(t)
+	id := newRun(t, s, clientName(t), measurement.KindLatency)
+	events := make(chan measurement.Event)
+	done := make(chan int)
+	w := &Writer{Store: s}
+	go func() { done <- w.Consume(context.Background(), id, events) }()
+	events <- started(measurement.KindLatency)
+	events <- finished(okLatency())
+	close(events)
+	if n := <-done; n != 0 {
+		t.Fatalf("%d unwritten", n)
+	}
+	r, _ := s.GetRun(context.Background(), id)
+	if r.Status != "succeeded" {
+		t.Fatalf("status %q", r.Status)
+	}
+}
+
 func TestAnalytics(t *testing.T) {
 	s := openTest(t)
 	ctx := context.Background()

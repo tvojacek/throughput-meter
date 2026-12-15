@@ -1,5 +1,35 @@
 # Operations
 
+## Second Target (target-compose.yml)
+
+`target-compose.yml` runs one more Target, `target-2`, as its own compose project (`throughput-target`) next to the
+main stack: no database, Grafana or Client, only the Target. It joins the main stack's `measurement` network, so the
+Client reaches it by its service name, and mounts only `target/target-2/` of the main stack's `certs` volume.
+The container is read-only, runs as uid 10001 without capabilities and publishes no port.
+
+1. `config/targets.json` has the entry from the start, so the certificates made by the first `up` already include
+   `target-2`; the host in `uri` is the service name and the certificate SAN:
+   ```json
+   {"name": "target-2", "uri": "https://target-2:8443", "description": "second target, started separately by target-compose.yml (branch extensions)"}
+   ```
+2. Start it (the main stack must exist: the network and the volume are `external`):
+   ```sh
+   docker compose -f target-compose.yml up -d --build
+   docker compose -f target-compose.yml logs    # "target listening addr=:8443 name=target-2"
+   docker compose run --rm --build cli run -target target-2 -wait
+   ```
+   `STACK` (default `throughput-meter`, the main stack's project name pinned by `name:` in `compose.yaml`) selects
+   `<STACK>_measurement` and `<STACK>_certs`.
+
+After every `make certs-regen` restart it too: `docker compose -f target-compose.yml restart`.
+The certificates expire with the CA (7 days by default), so a forgotten Target stops accepting Clients on its own.
+
+**On another machine** (closer to production) the same service needs its own network and a copy of the directory
+instead of the volume: put the machine's DNS name or IP into `uri` (it becomes the SAN), copy `target/target-2/`
+from the volume (`docker run --rm -v throughput-meter_certs:/certs:ro alpine:3.25.0 tar -C /certs/target/target-2 -cf - . > target-2-certs.tar`),
+on the machine mount it with `- ./certs:/certs:ro` (owned by uid 10001, the key is 0600), drop the `external` network
+and volume and publish `8443:8443`.
+
 ## Passwords
 
 `ops/passwords.sh` (compose service `passwords`) generates five independent passwords (32 random bytes, hex) into the volumes `admin_secret`, `client_secret`, `grafana_secret`, `grafana_admin` and `grafana_viewer`, as a file `password` with mode 0400.
@@ -38,7 +68,7 @@ NET_DELAY=20ms NET_JITTER=2ms NET_DOWN_RATE=100mbit NET_UP_RATE=20mbit \
 docker compose logs netem-target netem-client     # shows the qdiscs that were set
 
 # measure (3 s after 1 s warm-up, 10 pings)
-docker compose run --rm cli run -target target-1 -duration 3s -warmup 1s -pings 10
+docker compose run --rm cli run -target target-1 -duration 3s -warmup 1s -pings 10 -wait
 #   latency  median_ms      ~ 20      (min..max within 20 +- 2 ms)
 #   download sustained_mbps ~ 95
 #   upload   sustained_mbps ~ 19
@@ -70,7 +100,7 @@ Calibration, one step at a time (always pass every value):
 
 ```sh
 S="docker compose --profile shaped up -d --build netem-target netem-client"
-R="docker compose run --rm cli run -target target-1 -duration 5s -warmup 2s -pings 20"
+R="docker compose run --rm cli run -target target-1 -duration 5s -warmup 2s -pings 20 -wait"
 docker compose --profile shaped stop netem-target netem-client && $R          # 1) baseline: ~0.15 ms, Gbit/s
 NET_DELAY=50ms NET_DOWN_RATE=0 NET_UP_RATE=0 sh -c "$S" && $R                  # 2) delay only: median 50-55 ms
 NET_DELAY=0 NET_DOWN_RATE=100mbit NET_UP_RATE=20mbit sh -c "$S" && $R         # 3) rate only: ~95 / ~19 Mbit/s

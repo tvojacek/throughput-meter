@@ -79,6 +79,7 @@ func pingOnce(ctx context.Context, client *http.Client, baseURL string, rec *met
 	if err != nil {
 		return stageErr(KindLatency, StageConfig, "", err)
 	}
+	setSession(req)
 	rec.resetConn() // the stage of a failure is where this request got, not an earlier one
 	resp, err := client.Do(req)
 	if err != nil {
@@ -134,15 +135,4 @@ func latency(ctx context.Context, client *http.Client, baseURL string, n int, in
 		}
 	}
 	return newLatencyStats(samples, newConn), rec.finish(), nil
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
